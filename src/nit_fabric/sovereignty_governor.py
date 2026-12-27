@@ -25,6 +25,10 @@ MANDATORY_AWS_KEYS = (
 MAX_KEY_AGE_DAYS = 90
 # Recorded as unverified when a whole cloud could not be scanned
 CLOUD_SOURCES = ("aws_account", "gcp")
+EVERYONE = {"allUsers", "allAuthenticatedUsers"}
+ANY_ADDRESS = {"0.0.0.0/0", "::/0"}
+# bin/verify_deployment.py in managed-cloud-infra creates these on purpose without a working sidecar
+PROBE_PODS = ("verify-probe-plaintext", "verify-probe-meshed")
 AWS_EVIDENCE_KEYS = ("aws_s3_buckets", "vpcs", "aws_cidrs")
 
 
@@ -111,7 +115,7 @@ class SovereigntyGovernor:
             and str(r.get("direction", "INGRESS")).upper() == "INGRESS"
             and str(r.get("action", "allow")).lower() != "deny"
             and not r.get("denied")
-            and {"0.0.0.0/0", "::/0"} & set(r.get("source_ranges", []))
+            and ANY_ADDRESS & set(r.get("source_ranges", []))
         ]
         if open_ingress:
             network_score = max(0.0, network_score - 40)
@@ -180,7 +184,15 @@ class SovereigntyGovernor:
             identity_score = max(0.0, identity_score - 30)
             tips.append(f"Identity: Restrict broad project-level Owner/Editor roles: {', '.join(broad)}.")
 
-        aws_failed = False
+        public_roles = sorted({
+            b.get("role", "unknown role")
+            for b in context.get("gcp_iam_policies", []) if EVERYONE & set(b.get("members") or [])
+        })
+        if public_roles:
+            identity_score = max(0.0, identity_score - 50)
+            tips.append(f"Identity: Remove allUsers/allAuthenticatedUsers from project roles: {', '.join(public_roles)}.")
+
+        aws_failed = bool(public_buckets)
         if "aws_account" in context:
             if any(key not in context for key in MANDATORY_AWS_KEYS):
                 posture_unverified = True
@@ -210,7 +222,7 @@ class SovereigntyGovernor:
             for t in tips
         )
         # One of these is serious enough to fail on its own, whatever the weighted score says
-        gcp_failed = bool(open_ingress or broad)
+        gcp_failed = bool(open_ingress or broad or public_roles)
         if final_score < 80 or gke_posture_failed or aws_failed or gcp_failed:
             status = "NON_COMPLIANT"
         elif posture_unverified:
@@ -272,8 +284,9 @@ class SovereigntyGovernor:
             p for p in mesh.get("pods", [])
             if not p.get("metadata", {}).get("deletionTimestamp")
             and p.get("status", {}).get("phase") not in ("Succeeded", "Failed")
-            # smoke-test probes are deliberately uninjected or never Ready
-            and "verify-deployment/probe" not in p.get("metadata", {}).get("labels", {})
+            # The label alone is not enough: anyone could add it to hide a pod
+            and not ("verify-deployment/probe" in p.get("metadata", {}).get("labels", {})
+                     and p["metadata"].get("name") in PROBE_PODS)
         ]
         if not pods:
             return self._k8s_result(0.0, 0.0, 0.0, ["Mesh: no workload pods found; an empty mesh is non-compliant."])
@@ -339,6 +352,20 @@ class SovereigntyGovernor:
                     )
         return tips
 
+    @staticmethod
+    def _admits_anyone(rule: dict[str, Any]) -> bool:
+        """True unless every way to match this ALLOW rule names who may call."""
+        def names_callers(source: dict[str, Any]) -> bool:
+            # The not* fields only exclude some callers, so everyone else still gets in
+            allowed = [values for field, values in source.items() if not field.startswith("not") and values]
+            return any("*" not in values for values in allowed)
+
+        if any(c.get("values") and "*" not in c["values"] and c.get("key", "").startswith(("source.", "request.auth."))
+               for c in rule.get("when") or []):
+            return False
+        sources = [entry.get("source") or {} for entry in rule.get("from") or []]
+        return not sources or not all(names_callers(source) for source in sources)
+
     def _check_authorization(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         local = mesh.get("authorization_policies", [])
@@ -360,18 +387,31 @@ class SovereigntyGovernor:
             spec = policy.get("spec", {})
             if spec.get("action", "ALLOW") != "ALLOW":
                 continue
-            if any(not rule for rule in spec.get("rules") or []):
-                tips.append(f"Authorization: {self._ref('AuthorizationPolicy', policy)} allows all requests.")
+            if any(self._admits_anyone(rule) for rule in spec.get("rules") or []):
+                tips.append(f"Authorization: {self._ref('AuthorizationPolicy', policy)} allows callers it does not name.")
         return tips
 
     def _check_network_policies(self, mesh: dict[str, Any]) -> list[str]:
-        for policy in mesh.get("network_policies", []):
-            spec = policy.get("spec", {})
-            if (not spec.get("podSelector")
-                    and "Ingress" in spec.get("policyTypes", [])
-                    and not spec.get("ingress")):
-                return []
-        return ["Network: no default-deny ingress NetworkPolicy."]
+        def admits_anyone(rule: dict[str, Any]) -> bool:
+            peers = rule.get("from") or []
+            return not peers or any(
+                (peer.get("ipBlock") or {}).get("cidr") in ANY_ADDRESS
+                or ("ipBlock" not in peer and not peer.get("namespaceSelector") and not peer.get("podSelector")
+                    and "namespaceSelector" in peer)
+                for peer in peers
+            )
+
+        tips = []
+        policies = mesh.get("network_policies", [])
+        if not any(not p.get("spec", {}).get("podSelector")
+                   and "Ingress" in p.get("spec", {}).get("policyTypes", [])
+                   and not p.get("spec", {}).get("ingress") for p in policies):
+            tips.append("Network: no default-deny ingress NetworkPolicy.")
+        # Policies add up, so one open rule undoes the default deny for the pods it selects
+        for policy in policies:
+            if any(admits_anyone(rule) for rule in policy.get("spec", {}).get("ingress") or []):
+                tips.append(f"Network: {self._ref('NetworkPolicy', policy)} allows ingress from anywhere.")
+        return tips
 
     def _check_sidecars(self, pods: list[dict[str, Any]]) -> list[str]:
         tips = []
@@ -381,6 +421,10 @@ class SovereigntyGovernor:
             statuses = status.get("containerStatuses", []) + status.get("initContainerStatuses", [])
             if not any(c.get("name") == "istio-proxy" and c.get("ready") is True for c in statuses):
                 tips.append(f"Sidecar: {self._ref('Pod', pod)} has no ready istio-proxy.")
+            annotations = pod.get("metadata", {}).get("annotations") or {}
+            if (annotations.get("traffic.sidecar.istio.io/excludeInboundPorts")
+                    or annotations.get("traffic.sidecar.istio.io/includeInboundPorts", "*") != "*"):
+                tips.append(f"Sidecar: {self._ref('Pod', pod)} lets some inbound ports skip istio-proxy.")
         return tips
 
     @staticmethod

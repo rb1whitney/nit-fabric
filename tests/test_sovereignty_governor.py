@@ -183,11 +183,13 @@ class TestSovereigntyGovernor(unittest.TestCase):
             {"gcp_firewall_rules": [{"name": "open-v4", "source_ranges": ["0.0.0.0/0"]}]},
             {"gcp_firewall_rules": [{"name": "open-v6", "source_ranges": ["::/0"]}]},
             {"gcp_iam_policies": [{"role": "roles/editor", "members": ["serviceAccount:x"]}]},
+            {"gcp_iam_policies": [{"role": "roles/storage.objectViewer", "members": ["allUsers"]}]},
+            {"gcp_iam_policies": [{"role": "roles/run.invoker", "members": ["user:a", "allAuthenticatedUsers"]}]},
         ):
             res = SovereigntyGovernor().calculate_score({**clean, **finding})
             self.assertEqual(res["compliance_status"], "NON_COMPLIANT", finding)
 
-    def test_aws_only_scores_unchanged(self):
+    def test_aws_only_public_bucket_fails(self):
         res_clean = SovereigntyGovernor().calculate_score({
             "aws_s3_buckets": [{"name": "private", "public_access": False}],
         })
@@ -198,7 +200,7 @@ class TestSovereigntyGovernor(unittest.TestCase):
             "aws_s3_buckets": [{"name": "public", "public_access": True}],
         })
         self.assertEqual(res_pub["sovereignty_score"], 88.0)
-        self.assertEqual(res_pub["compliance_status"], "COMPLIANT")
+        self.assertEqual(res_pub["compliance_status"], "NON_COMPLIANT")
 
     def test_calculate_score_violations(self):
         """Verify deductions and compliance failure on security breaches."""

@@ -69,6 +69,11 @@ def main():
                 cmd.append("--verbose")
             subprocess.run(cmd, check=True)
             subprocess.run([sys.executable, str(base_dir / "security_graph.py")], check=True)
+            status = json.loads((out_dir / "context.json").read_text())["compliance_status"]
+            print(f"### Verdict: {status} ###")
+            # Mock findings are invented, so they must not fail a pipeline
+            if args.mode != "mock" and status != "COMPLIANT":
+                sys.exit(2)
         
         elif args.command == "visualize":
             subprocess.run([sys.executable, str(base_dir / "visualizer.py")], check=True)

@@ -97,6 +97,57 @@ class TestK3sScoring(unittest.TestCase):
                 mesh[key].append(obj("open-door", spec, ns))
                 self.assert_non_compliant(mesh, f"{ns}/open-door")
 
+    def test_a_policy_that_cancels_a_good_one_fails(self):
+        def rule(**source):
+            return {"from": [{"source": source}]}
+
+        for open_rule in (
+            {"to": [{"operation": {"paths": ["/*"]}}]},
+            {"when": [{"key": "request.headers[x-any]", "values": ["*"]}]},
+            {"from": [{"source": {}}]},
+            rule(principals=["*"]),
+            rule(notNamespaces=["other"]),
+        ):
+            mesh = healthy_mesh()
+            mesh["authorization_policies"].append(obj("side-door", {"action": "ALLOW", "rules": [open_rule]}))
+            self.assert_non_compliant(mesh, "side-door")
+        for ingress in ({}, {"ports": [{"port": 8000}]}, {"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]},
+                        {"from": [{"ipBlock": {"cidr": "::/0"}}]}, {"from": [{"namespaceSelector": {}}]}):
+            mesh = healthy_mesh()
+            mesh["network_policies"].append(obj("side-gate", {"podSelector": {}, "ingress": [ingress]}))
+            self.assert_non_compliant(mesh, "side-gate")
+
+    def test_narrow_policies_stay_compliant(self):
+        mesh = healthy_mesh()
+        mesh["authorization_policies"].append(obj("narrow", {"rules": [
+            {"from": [{"source": {"namespaces": ["monitoring"]}}]},
+            {"when": [{"key": "request.auth.claims[iss]", "values": ["https://issuer.example"]}]},
+        ]}))
+        mesh["network_policies"].append(obj("narrow", {"podSelector": {}, "ingress": [
+            {"from": [{"namespaceSelector": {"matchLabels": {"name": "monitoring"}}}]},
+            {"from": [{"namespaceSelector": {}, "podSelector": {"matchLabels": {"app": "alloy"}}}]},
+        ]}))
+        res = score(mesh)
+        self.assertEqual(res["compliance_status"], "COMPLIANT", res["remediation_tips"])
+
+    def test_traffic_that_skips_the_sidecar_fails(self):
+        ready = {"phase": "Running", "containerStatuses": [{"name": "istio-proxy", "ready": True}]}
+        for annotation, value in (("excludeInboundPorts", "8000"), ("includeInboundPorts", "8080"),
+                                  ("includeInboundPorts", "")):
+            mesh = healthy_mesh()
+            pod = obj("bypass", status=ready)
+            pod["metadata"]["annotations"] = {f"traffic.sidecar.istio.io/{annotation}": value}
+            mesh["pods"].append(pod)
+            self.assert_non_compliant(mesh, "bypass")
+
+    def test_only_the_real_probe_pods_are_ignored(self):
+        for name, status in (("verify-probe-plaintext", "COMPLIANT"), ("intruder", "NON_COMPLIANT")):
+            mesh = healthy_mesh()
+            pod = obj(name, status={"phase": "Running"})
+            pod["metadata"]["labels"] = {"verify-deployment/probe": "true"}
+            mesh["pods"].append(pod)
+            self.assertEqual(score(mesh)["compliance_status"], status, name)
+
     def test_each_mandatory_control(self):
         for key, expected in (
             ("peer_authentications", "STRICT"),
