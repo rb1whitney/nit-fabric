@@ -3,7 +3,6 @@
 A source that could not be read is left out of the result and listed under `unverified_sources`.
 An empty list therefore always means "asked, and there are none"."""
 
-import json
 import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -250,24 +249,29 @@ class AWSDiscoverer:
 
     @staticmethod
     def _judge_trust(kind: str, value: str, conditions: dict[str, Any], account_id: str) -> dict[str, Any] | None:
+        # Only StringEquals pins a value: the other operators allow wildcards or a missing key.
+        # AWS ignores case in condition keys.
+        exact = {key.lower() for key in conditions.get("StringEquals", {})}
         if kind == "Federated":
-            if ":oidc-provider/" not in value:
+            if ":saml-provider/" in value:
                 return {"kind": "federated", "problem": None}
-            # Only an exact match pins the workload; StringLike may hide a wildcard
-            exact = conditions.get("StringEquals", {})
+            if ":oidc-provider/" not in value:
+                # Built-in providers such as Cognito, Google, Amazon and Facebook serve everyone's applications
+                pinned = {f"{value}:aud".lower(), f"{value}:app_id".lower()} & exact
+                return {"kind": "federated", "problem": None if pinned else "does not pin aud or app_id"}
             issuer = value.split(":oidc-provider/", 1)[1]
-            missing = [claim for claim in ("sub", "aud") if f"{issuer}:{claim}" not in exact]
+            missing = [claim for claim in ("sub", "aud") if f"{issuer}:{claim}".lower() not in exact]
             problem = f"does not pin {' and '.join(missing)}" if missing else None
             return {"kind": "oidc", "problem": problem}
         if kind != "AWS":
             return None
         if value == "*":
-            return {"kind": "anyone", "problem": None if conditions else "any AWS account may assume it"}
+            pinned = {"aws:principalorgid", "aws:principalaccount", "aws:principalarn"} & exact
+            return {"kind": "anyone", "problem": None if pinned else "any AWS account may assume it"}
         owner = value.split(":")[4] if value.startswith("arn:") else value
         if owner == account_id or not owner.isdigit():
             return None
-        pinned = "sts:ExternalId" in json.dumps(conditions)
-        return {"kind": "account", "problem": None if pinned else "other account without an external ID"}
+        return {"kind": "account", "problem": None if "sts:externalid" in exact else "other account without an external ID"}
 
     # --- detection ---
 

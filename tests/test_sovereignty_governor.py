@@ -5,7 +5,7 @@ import unittest
 # Adjust path to import nit_fabric modules
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from nit_fabric.sovereignty_governor import SovereigntyGovernor
+from nit_fabric.sovereignty_governor import MANDATORY_GCP_KEYS, SovereigntyGovernor
 
 
 class TestSovereigntyGovernor(unittest.TestCase):
@@ -175,6 +175,17 @@ class TestSovereigntyGovernor(unittest.TestCase):
         res = SovereigntyGovernor().calculate_score(context)
         self.assertEqual(res["compliance_status"], "COMPLIANT")
         self.assertEqual(res["sovereignty_score"], 100.0)
+
+    def test_one_serious_gcp_finding_is_enough_to_fail(self):
+        clean = {key: [] for key in MANDATORY_GCP_KEYS}
+        self.assertEqual(SovereigntyGovernor().calculate_score(clean)["compliance_status"], "COMPLIANT")
+        for finding in (
+            {"gcp_firewall_rules": [{"name": "open-v4", "source_ranges": ["0.0.0.0/0"]}]},
+            {"gcp_firewall_rules": [{"name": "open-v6", "source_ranges": ["::/0"]}]},
+            {"gcp_iam_policies": [{"role": "roles/editor", "members": ["serviceAccount:x"]}]},
+        ):
+            res = SovereigntyGovernor().calculate_score({**clean, **finding})
+            self.assertEqual(res["compliance_status"], "NON_COMPLIANT", finding)
 
     def test_aws_only_scores_unchanged(self):
         res_clean = SovereigntyGovernor().calculate_score({

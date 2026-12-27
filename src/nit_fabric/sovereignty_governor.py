@@ -23,6 +23,8 @@ MANDATORY_AWS_KEYS = (
     "aws_eks_clusters",
 )
 MAX_KEY_AGE_DAYS = 90
+# Recorded as unverified when a whole cloud could not be scanned
+CLOUD_SOURCES = ("aws_account", "gcp")
 AWS_EVIDENCE_KEYS = ("aws_s3_buckets", "vpcs", "aws_cidrs")
 
 
@@ -84,6 +86,10 @@ class SovereigntyGovernor:
         data_score = 100.0
         tips = []
         posture_unverified = False
+        for item in unverified_sources:
+            if item.get("source") in CLOUD_SOURCES:
+                posture_unverified = True
+                tips.append(f"Evidence: {item['source']} was not scanned: {item.get('reason', 'unknown reason')}.")
 
         # --- 1. Network Isolation (40% Weight) ---
         # Penalize for public IPs or wide open ingress
@@ -105,11 +111,11 @@ class SovereigntyGovernor:
             and str(r.get("direction", "INGRESS")).upper() == "INGRESS"
             and str(r.get("action", "allow")).lower() != "deny"
             and not r.get("denied")
-            and "0.0.0.0/0" in r.get("source_ranges", [])
+            and {"0.0.0.0/0", "::/0"} & set(r.get("source_ranges", []))
         ]
         if open_ingress:
             network_score = max(0.0, network_score - 40)
-            tips.append(f"Network: Remove wide-open ingress (0.0.0.0/0) in firewall rules: {', '.join([r['name'] for r in open_ingress])}.")
+            tips.append(f"Network: Remove wide-open ingress (0.0.0.0/0 or ::/0) in firewall rules: {', '.join([r['name'] for r in open_ingress])}.")
 
         # --- 2. Identity Isolation (30% Weight) ---
         # Penalize for overprivileged roles or GKE posture failures / unknowns.
@@ -203,7 +209,9 @@ class SovereigntyGovernor:
             t.startswith("GKE: ") and "unverified" not in t
             for t in tips
         )
-        if final_score < 80 or gke_posture_failed or aws_failed:
+        # One of these is serious enough to fail on its own, whatever the weighted score says
+        gcp_failed = bool(open_ingress or broad)
+        if final_score < 80 or gke_posture_failed or aws_failed or gcp_failed:
             status = "NON_COMPLIANT"
         elif posture_unverified:
             status = "UNVERIFIED"

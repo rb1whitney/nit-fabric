@@ -190,7 +190,19 @@ class TestAWSDiscovery(unittest.TestCase):
              "does not pin sub"),
             (role("r", "*"), "any AWS account"),
             (role("r", {"AWS": other}), "without an external ID"),
+            (role("r", "*", {"Bool": {"aws:SecureTransport": "true"}}), "any AWS account"),
+            (role("r", "*", {"StringLike": {"aws:PrincipalOrgID": "*"}}), "any AWS account"),
+            (role("r", "*", {"ArnEquals": {"aws:PrincipalArn": "arn:aws:iam::*:role/x"}}), "any AWS account"),
+            (role("r", {"AWS": other}, {"StringLike": {"sts:ExternalId": "*"}}), "without an external ID"),
+            (role("r", {"AWS": other}, {"Null": {"sts:ExternalId": "true"}}), "without an external ID"),
+            (role("r", {"Federated": "cognito-identity.amazonaws.com"}), "does not pin aud"),
+            (role("r", {"Federated": "accounts.google.com"}, {"StringLike": {"accounts.google.com:aud": "*"}}),
+             "does not pin aud"),
+            (role("r", "*", {"StringEquals": {"aws:PrincipalOrgID": "o-1"}}), None),
+            (role("r", {"Federated": "accounts.google.com"}, {"StringEquals": {"accounts.google.com:aud": "a"}}), None),
+            (role("r", {"Federated": f"arn:aws:iam::{ACCOUNT}:saml-provider/idp"}), None),
             (role("r", {"AWS": other}, {"StringEquals": {"sts:ExternalId": "e"}}), None),
+            (role("r", {"AWS": other}, {"StringEquals": {"sts:externalid": "e"}}), None),
             (role("r", {"Federated": OIDC}, {"StringEquals": {sub: "s", aud: "a"}}), None),
         ]
         for subject, problem in cases:
@@ -223,6 +235,12 @@ class TestBothClouds(unittest.TestCase):
         self.assertEqual({n["name"] for n in result["nat_gateways"]}, {"nat-1", "gcp-nat"})
         self.assertEqual({u["source"] for u in result["unverified_sources"]}, {"aws_cloudtrails", "gcp_vpc_sc"})
         self.assertEqual(result["compliance_status"], "UNVERIFIED")
+
+    def test_a_cloud_that_was_not_scanned_blocks_compliant(self):
+        self.assertEqual(self.combined(scan(), self.gcp())["compliance_status"], "COMPLIANT")
+        result = self.combined(scan(GetCallerIdentity=NoCredentialsError()), self.gcp())
+        self.assertEqual(result["compliance_status"], "UNVERIFIED")
+        self.assertIn("aws_account", " ".join(result["remediation_tips"]))
 
     def test_address_ranges_of_both_clouds_can_be_compared(self):
         result = self.combined(scan(), self.gcp())

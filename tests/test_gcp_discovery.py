@@ -517,12 +517,12 @@ class TestGCPDiscovery(unittest.TestCase):
         ):
             self.assertIn(expected, names)
 
-    def test_discover_missing_project_keeps_aws_score_and_records_unverified_gcp(self):
+    def test_discover_missing_project_keeps_aws_score_but_is_unverified(self):
         disc = CloudDiscoverer(mode="cli")
         with patch.object(disc.aws_disc, "discover_all", return_value={"aws_s3_buckets": [{"name": "ok", "public_access": False}], "vpcs": []}), \
              patch.object(disc, "_run_cli", return_value="\n"):
             ctx = disc.discover_all()
-        self.assertEqual(ctx["compliance_status"], "COMPLIANT")
+        self.assertEqual(ctx["compliance_status"], "UNVERIFIED")
         self.assertEqual(ctx["sovereignty_score"], 100.0)
         self.assertTrue(any(u["source"] == "gcp" for u in ctx["unverified_sources"]))
 
