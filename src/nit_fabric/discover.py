@@ -1,10 +1,10 @@
+import argparse
 import json
 import logging
-import sys
-import argparse
 import subprocess
+import sys
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Any
 
 from nit_fabric.aws_discoverer import AWSDiscoverer
 from nit_fabric.gcp_discoverer import GCPDiscoverer
@@ -26,7 +26,7 @@ class CloudDiscoverer:
         self.gcp_disc = GCPDiscoverer()
         self.governor = SovereigntyGovernor()
 
-    def discover_all(self) -> Dict[str, Any]:
+    def discover_all(self) -> dict[str, Any]:
         context = {}
         if self.mode == "mock":
             logger.info("Running in MOCK mode. Returning synthetic truth-report.")
@@ -45,7 +45,7 @@ class CloudDiscoverer:
                 context["aws_cidrs"] = [vpc["CidrBlock"] for vpc in aws_data["vpcs"] if vpc.get("CidrBlock")]
 
             # Run high-res GCP discoverer
-            unverified_sources: List[Dict[str, str]] = []
+            unverified_sources: list[dict[str, str]] = []
             project_id = self._run_cli(["gcloud", "config", "get-value", "project"]).strip()
             # Try to get active folder/org parent id dynamically
             parent_id = ""
@@ -75,7 +75,9 @@ class CloudDiscoverer:
                 nats = [d["nat_gateways"] for d in (aws_data, gcp_data) if d.get("nat_gateways") is not None]
                 context.update(gcp_data)
                 context["nat_gateways"] = [nat for found in nats for nat in found] if nats else None
-                context["gcp_cidrs"] = [c for s in gcp_data.get("gcp_subnets", []) for c in s.get("cidrs", [])]
+                context.setdefault(
+                    "gcp_cidrs", [c for s in gcp_data.get("gcp_subnets", []) for c in s.get("cidrs", [])]
+                )
             else:
                 logger.warning("No active gcloud project configured; skipping GCP discovery.")
                 unverified_sources.append({
@@ -91,7 +93,7 @@ class CloudDiscoverer:
         
         return context
 
-    def _run_cli(self, cmd: List[str]) -> str:
+    def _run_cli(self, cmd: list[str]) -> str:
         logger.debug(f"Executing CLI command: {' '.join(cmd)}")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -105,7 +107,7 @@ class CloudDiscoverer:
             logger.error(error_msg)
             raise RuntimeError(error_msg) from e
 
-    def _get_mock_data(self) -> Dict[str, Any]:
+    def _get_mock_data(self) -> dict[str, Any]:
         return {
             "aws_cidrs": ["10.0.0.0/16", "10.0.1.0/24"],
             "gcp_cidrs": ["10.1.0.0/16", "192.168.1.0/24"],

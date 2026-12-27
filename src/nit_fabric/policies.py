@@ -1,16 +1,18 @@
 import ipaddress
-import yaml
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Optional
-from nit_fabric.schemas import UnifiedSecurityRule, BoundaryViolation
+from typing import Any
+
+import yaml
+
+from nit_fabric.schemas import BoundaryViolation, UnifiedSecurityRule
 
 logger = logging.getLogger("nit-fabric.policies")
 
 class Policy:
     """Base class for all deterministic policies."""
-    def __init__(self, name: str, description: str, severity: str = "CRITICAL", params: Dict[str, Any] = None,
-                 scope: Optional[str] = None):
+    def __init__(self, name: str, description: str, severity: str = "CRITICAL", params: dict[str, Any] | None = None,
+                 scope: str | None = None):
         # None applies in every mode; "cloud" and "k3s" restrict the policy to that environment
         self.scope = scope
         self.name = name
@@ -19,12 +21,12 @@ class Policy:
         self.params = params or {}
         self.advice = self.params.get("remediation_advice", "")
 
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         raise NotImplementedError
 
 class CIDROverlapPolicy(Policy):
     """Network Expert Rule: Detects CIDR overlaps across all cloud and on-prem pools."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         
         # 1. Gather all CIDR pools
@@ -72,15 +74,18 @@ class CIDROverlapPolicy(Policy):
         return violations
 
 class PublicIngressPolicy(Policy):
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         sensitive_ports = self.params.get("sensitive_ports", [])
         rules = context.get("rules", [])
         for rule in rules:
-            if rule.direction == "INGRESS" and rule.action == "ALLOW":
-                if "0.0.0.0/0" in rule.source_cidr:
-                    if rule.port_range in sensitive_ports or not rule.port_range:
-                        violations.append(BoundaryViolation(
+            if (
+                rule.direction == "INGRESS"
+                and rule.action == "ALLOW"
+                and "0.0.0.0/0" in rule.source_cidr
+                and (rule.port_range in sensitive_ports or not rule.port_range)
+            ):
+                violations.append(BoundaryViolation(
                             rule=rule,
                             violation_type=self.name,
                             remediation_proposal="Restrict source CIDR to internal ranges.",
@@ -90,7 +95,7 @@ class PublicIngressPolicy(Policy):
         return violations
 
 class AWSPublicS3Policy(Policy):
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         buckets = context.get("aws_s3_buckets", [])
         for bucket in buckets:
@@ -112,7 +117,7 @@ class AWSPublicS3Policy(Policy):
         return violations
 
 class GCPExternalIPPolicy(Policy):
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         instances = context.get("gcp_instances", [])
         for instance in instances:
@@ -135,7 +140,7 @@ class GCPExternalIPPolicy(Policy):
 
 class VPCEndpointPolicy(Policy):
     """AWS Expert Rule: Ensures services are accessed via VPC Endpoints."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         vpcs = context.get("vpcs", [])
         for vpc in vpcs:
@@ -151,6 +156,7 @@ class VPCEndpointPolicy(Policy):
                         break
                 
                 if not found:
+                    vpc_id = vpc.get("id") or vpc.get("VpcId", "unknown")
                     violations.append(BoundaryViolation(
                         rule=UnifiedSecurityRule(
                             rule_id=f"missing-endpoint-{svc}",
@@ -159,7 +165,7 @@ class VPCEndpointPolicy(Policy):
                             action="DENY"
                         ),
                         violation_type=self.name,
-                        remediation_proposal=f"Create a VPC Endpoint for {svc} in VPC {vpc['id']}.",
+                        remediation_proposal=f"Create a VPC Endpoint for {svc} in VPC {vpc_id}.",
                         advice=self.advice,
                         severity=self.severity
                     ))
@@ -167,7 +173,7 @@ class VPCEndpointPolicy(Policy):
 
 class GKEWorkloadIdentityPolicy(Policy):
     """GCP Expert Rule: Ensures GKE clusters use Workload Identity."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         clusters = context.get("gke_clusters", [])
         for cluster in clusters:
@@ -194,7 +200,7 @@ class GKEWorkloadIdentityPolicy(Policy):
 
 class BinaryAuthorizationPolicy(Policy):
     """GCP Expert Rule: Ensures Binary Authorization is ENFORCED."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         clusters = context.get("gke_clusters", [])
         for cluster in clusters:
@@ -215,7 +221,7 @@ class BinaryAuthorizationPolicy(Policy):
 
 class IAMAccessAnalyzerPolicy(Policy):
     """AWS Expert Rule: Checks for IAM Access Analyzer findings."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         findings = context.get("iam_findings", [])
         for finding in findings:
@@ -235,7 +241,7 @@ class IAMAccessAnalyzerPolicy(Policy):
 
 class SharedVPCPolicy(Policy):
     """GCP Expert Rule: Validates Shared VPC hierarchy."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         networks = context.get("gcp_networks", [])
         for net in networks:
@@ -255,7 +261,7 @@ class SharedVPCPolicy(Policy):
 
 class PrivateAccessPolicy(Policy):
     """Security Specialist Rule: Ensures private access to cloud services is enabled."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         # GCP Subnets
         subnets = context.get("gcp_subnets", [])
@@ -279,6 +285,7 @@ class PrivateAccessPolicy(Policy):
         for vpc in vpcs:
             for ep in vpc.get("endpoints", []):
                 if isinstance(ep, dict) and ep.get("Type") == "Interface" and not ep.get("DnsEnabled", False):
+                    vpc_id = vpc.get("id") or vpc.get("VpcId", "unknown")
                     violations.append(BoundaryViolation(
                         rule=UnifiedSecurityRule(
                             rule_id=f"aws-ep-dns-disabled-{ep['Service']}",
@@ -287,19 +294,19 @@ class PrivateAccessPolicy(Policy):
                             action="DENY"
                         ),
                         violation_type=self.name,
-                        remediation_proposal=f"Enable Private DNS for endpoint {ep['Service']} in VPC {vpc['id']}.",
+                        remediation_proposal=f"Enable Private DNS for endpoint {ep['Service']} in VPC {vpc_id}.",
                         severity=self.severity,
-                        metadata={"vpc_id": vpc['id'], "service": ep['Service']}
+                        metadata={"vpc_id": vpc_id, "service": ep['Service']}
                     ))
         return violations
 
 class InspectionVPCPolicy(Policy):
     """Security Specialist Rule: Ensures cross-cloud transit passes through an inspection hub."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         # Simplified: Check if an 'inspection' VPC exists in the context
         vpcs = context.get("vpcs", [])
-        has_inspection = any("inspection" in vpc['id'].lower() for vpc in vpcs)
+        has_inspection = any("inspection" in (vpc.get("id") or vpc.get("VpcId", "")).lower() for vpc in vpcs)
         if not has_inspection:
             violations.append(BoundaryViolation(
                 rule=UnifiedSecurityRule(
@@ -316,7 +323,7 @@ class InspectionVPCPolicy(Policy):
 
 class ResourceAttributePolicy(Policy):
     """Generic policy to check if a resource attribute matches a required state."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         resource_type = self.params.get("resource_type")
         attribute = self.params.get("attribute")
@@ -355,7 +362,7 @@ class ResourceAttributePolicy(Policy):
 
 class ResourceExistencePolicy(Policy):
     """Generic policy to check if a required resource exists."""
-    def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         resource_type = self.params.get("resource_type")
         # A dotted resource_type reaches into nested context, e.g. k8s_mesh.pods
@@ -403,8 +410,8 @@ class PolicyLoader:
             "ResourceExistencePolicy": ResourceExistencePolicy
         }
 
-    def load(self) -> List[Policy]:
-        with open(self.config_path, "r") as f:
+    def load(self) -> list[Policy]:
+        with open(self.config_path) as f:
             config = yaml.safe_load(f)
         
         policies = []
@@ -421,13 +428,13 @@ class PolicyLoader:
         return policies
 
 class PolicyEngine:
-    def __init__(self, config_path: str = None):
+    def __init__(self, config_path: str | None = None):
         if not config_path:
             config_path = str(Path(__file__).parent / "policies.yaml")
         self.loader = PolicyLoader(config_path)
         self.policies = self.loader.load()
 
-    def run_all(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
+    def run_all(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         all_violations = []
         is_k3s = context.get("mode") == "k3s"
         excluded_scope = "cloud" if is_k3s else "k3s"

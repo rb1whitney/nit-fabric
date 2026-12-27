@@ -1,6 +1,5 @@
 # TODO
 
-- [ ] Review and commit the GCP and AWS discovery rewrite. Leave out the `.venv` symlink. PR #13 conflicts with master.
 - [ ] GKE control plane: a public endpoint limited to a few addresses fails, while the same setup on EKS passes. Pick
       one rule for both.
 - [ ] Judge open ingress by port and purpose: an intended public web gateway is reported like an open SSH port.

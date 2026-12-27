@@ -2,7 +2,7 @@ import json
 import logging
 import re
 import subprocess
-from typing import Dict, Any, List
+from typing import Any
 
 logger = logging.getLogger("nit-fabric.discovery.gcp")
 
@@ -10,16 +10,16 @@ class GCPDiscoverer:
     def __init__(self):
         pass
 
-    def _sanitize_string(self, val: str, regex: str = r"^[a-zA-Z0-9\-\.\@\_\/]+$") -> str:
+    def _sanitize_string(self, val: str, regex: str = r"[a-zA-Z0-9][a-zA-Z0-9\-\.\@\_\/]*") -> str:
         """Prevents argument injection by validating parameters against strict character classes."""
         if not val:
             return ""
-        if not re.match(regex, val):
+        if not re.fullmatch(regex, val):
             raise ValueError(f"Security Constraint: Input string contains invalid characters: {val}")
         return val
 
 
-    def _run_cli(self, cmd: List[str]) -> str:
+    def _run_cli(self, cmd: list[str]) -> str:
         logger.debug(f"Executing GCP CLI command: {' '.join(cmd)}")
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -33,7 +33,7 @@ class GCPDiscoverer:
             logger.error(error_msg)
             raise RuntimeError(error_msg) from e
 
-    def _query(self, cmd: List[str], expected_type: type = list, source: str = "") -> Any:
+    def _query(self, cmd: list[str], expected_type: type = list, source: str = "") -> Any:
         label = source or " ".join(cmd)
         out = self._run_cli(cmd)
         if not out or not out.strip():
@@ -49,7 +49,7 @@ class GCPDiscoverer:
         return data
 
     @staticmethod
-    def _metadata_map(resource: Dict[str, Any], field: str = "metadata") -> Dict[str, str]:
+    def _metadata_map(resource: dict[str, Any], field: str = "metadata") -> dict[str, str]:
         items = (resource.get(field) or {}).get("items") or []
         return {
             str(item.get("key", "")).lower(): str(item.get("value", "")).strip()
@@ -57,7 +57,7 @@ class GCPDiscoverer:
             if isinstance(item, dict) and "key" in item
         }
 
-    def get_project_metadata(self, project_id: str) -> Dict[str, Any]:
+    def get_project_metadata(self, project_id: str) -> dict[str, Any]:
         """Fetches Compute Engine project metadata (used for inherited enable-oslogin checks)."""
         project_id = self._sanitize_string(project_id)
         return self._query([
@@ -65,7 +65,7 @@ class GCPDiscoverer:
             f"--project={project_id}", "--format=json"
         ], expected_type=dict, source="gcp_project_metadata")
 
-    def get_shared_vpc_topology(self, host_project: str) -> Dict[str, Any]:
+    def get_shared_vpc_topology(self, host_project: str) -> dict[str, Any]:
         """Maps host project and associated service projects + usable subnets."""
         host_project = self._sanitize_string(host_project)
         try:
@@ -94,7 +94,7 @@ class GCPDiscoverer:
             "usable_subnets": sub_data
         }
 
-    def get_vpc_peerings(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_vpc_peerings(self, project_id: str) -> list[dict[str, Any]]:
         """Audits active VPC network peerings to verify project isolation."""
         project_id = self._sanitize_string(project_id)
         return self._query([
@@ -102,7 +102,7 @@ class GCPDiscoverer:
             f"--project={project_id}", "--format=json"
         ], expected_type=list, source="gcp_peerings")
 
-    def get_hierarchical_firewalls(self, parent_id: str) -> List[Dict[str, Any]]:
+    def get_hierarchical_firewalls(self, parent_id: str) -> list[dict[str, Any]]:
         """Audits Org or Folder level effective firewall policies."""
         parent_id = self._sanitize_string(parent_id)
         # e.g., parent_id = "organizations/123456" or "folders/78910"
@@ -111,7 +111,7 @@ class GCPDiscoverer:
             f"--parent={parent_id}", "--format=json"
         ], expected_type=list, source="gcp_hierarchical_firewalls")
 
-    def get_project_firewall_rules(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_project_firewall_rules(self, project_id: str) -> list[dict[str, Any]]:
         """Fetches project-level firewall rules to detect shadow policies."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -132,7 +132,7 @@ class GCPDiscoverer:
             } for f in data
         ]
 
-    def audit_workload_identity(self, gsa_email: str) -> List[str]:
+    def audit_workload_identity(self, gsa_email: str) -> list[str]:
         """Audits KSA-to-GSA Workload Identity bindings."""
         gsa_email = self._sanitize_string(gsa_email)
         policy = self._query([
@@ -149,7 +149,7 @@ class GCPDiscoverer:
                         bindings.append(ksa)
         return bindings
 
-    def get_project_iam_policy(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_project_iam_policy(self, project_id: str) -> list[dict[str, Any]]:
         """Audits project-level IAM bindings to detect GSA over-privileges."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -157,7 +157,7 @@ class GCPDiscoverer:
         ], expected_type=dict, source="gcp_iam_policies")
         return data.get("bindings", [])
 
-    def get_asset_inventory_resources(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_asset_inventory_resources(self, project_id: str) -> list[dict[str, Any]]:
         """Fetches a point-in-time snapshot of resources via Cloud Asset Inventory."""
         project_id = self._sanitize_string(project_id)
         return self._query([
@@ -165,7 +165,7 @@ class GCPDiscoverer:
             f"--scope=projects/{project_id}", "--format=json"
         ], expected_type=list, source="gcp_assets")
 
-    def get_instances(self, project_id: str, project_oslogin_enabled: bool = False) -> List[Dict[str, Any]]:
+    def get_instances(self, project_id: str, project_oslogin_enabled: bool = False) -> list[dict[str, Any]]:
         """Fetches Compute Engine instances to audit public IP, SA, and SSH key posture."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -210,7 +210,7 @@ class GCPDiscoverer:
         return bool(config.get(key, False)) if isinstance(config, dict) else None
 
     @classmethod
-    def _private_endpoint(cls, cluster: Dict[str, Any]) -> bool | None:
+    def _private_endpoint(cls, cluster: dict[str, Any]) -> bool | None:
         endpoints = cluster.get("controlPlaneEndpointsConfig")
         if isinstance(endpoints, dict) and isinstance(endpoints.get("ipEndpointsConfig"), dict):
             public_ip = cls._flag(endpoints["ipEndpointsConfig"], "enablePublicEndpoint")
@@ -218,7 +218,7 @@ class GCPDiscoverer:
             return not (public_ip or public_dns)
         return cls._flag(cluster.get("privateClusterConfig"), "enablePrivateEndpoint")
 
-    def apply_binauthz_policy(self, project_id: str, clusters: List[Dict[str, Any]]) -> None:
+    def apply_binauthz_policy(self, project_id: str, clusters: list[dict[str, Any]]) -> None:
         """A cluster set to enforce is only as strict as the project policy it enforces."""
         enforced = [c for c in clusters if c["binary_authorization"] == "ENFORCED"]
         if not enforced:
@@ -244,7 +244,7 @@ class GCPDiscoverer:
             else:
                 cluster["binary_authorization"] = rule.get("enforcementMode")
 
-    def get_gke_clusters(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_gke_clusters(self, project_id: str) -> list[dict[str, Any]]:
         """Fetches GKE clusters to audit control-plane, identity, encryption, and admission posture."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -318,7 +318,7 @@ class GCPDiscoverer:
             })
         return results
 
-    def get_subnets(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_subnets(self, project_id: str) -> list[dict[str, Any]]:
         """Fetches VPC subnets to audit Private Google Access and flow log properties."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -336,7 +336,7 @@ class GCPDiscoverer:
             } for s in data
         ]
 
-    def get_vpc_service_controls(self, parent_id: str) -> List[Dict[str, Any]]:
+    def get_vpc_service_controls(self, parent_id: str) -> list[dict[str, Any]]:
         """Audits active VPC Service Controls policies, which exist only at organization level."""
         kind, _, org_id = parent_id.partition("/")
         if kind != "organizations" or not org_id:
@@ -347,7 +347,7 @@ class GCPDiscoverer:
             f"--organization={org_id}", "--format=json"
         ], expected_type=list, source="gcp_vpc_sc")
 
-    def get_scc_findings(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_scc_findings(self, project_id: str) -> list[dict[str, Any]]:
         """Audits Security Command Center findings for vulnerabilities."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -362,7 +362,7 @@ class GCPDiscoverer:
             } for f in data
         ]
 
-    def get_resource_locations(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_resource_locations(self, project_id: str) -> list[dict[str, Any]]:
         """Reads the resource location constraint in effect on the project, inherited rules included."""
         project_id = self._sanitize_string(project_id)
         policy = self._query([
@@ -371,7 +371,7 @@ class GCPDiscoverer:
         ], expected_type=dict, source="gcp_resource_locations")
         return [policy] if policy else []
 
-    def get_logging_sinks(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_logging_sinks(self, project_id: str) -> list[dict[str, Any]]:
         """Fetches user-made log sinks; every project already has _Default and _Required."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -382,7 +382,7 @@ class GCPDiscoverer:
             for s in data if s["name"] not in ("_Default", "_Required")
         ]
 
-    def get_nat_gateways(self, project_id: str) -> List[Dict[str, Any]]:
+    def get_nat_gateways(self, project_id: str) -> list[dict[str, Any]]:
         """Fetches Cloud NAT gateways, which gcloud reports as part of their router."""
         project_id = self._sanitize_string(project_id)
         data = self._query([
@@ -393,9 +393,22 @@ class GCPDiscoverer:
             for r in data for nat in r.get("nats") or []
         ]
 
-    def discover_all(self, project_id: str, parent_id: str = "") -> Dict[str, Any]:
+    def get_probes(self, project_id: str) -> list[dict[str, Any]]:
+        """Cloud Run services labelled as nit-fabric probes that already have a URL."""
+        project_id = self._sanitize_string(project_id)
+        data = self._query([
+            "gcloud", "run", "services", "list", f"--project={project_id}", "--format=json"
+        ], expected_type=list, source="gcp_probes")
+        return [
+            {"name": s["metadata"]["name"], "url": s["status"]["url"], "cloud": "gcp"}
+            for s in data
+            if (s["metadata"].get("labels") or {}).get("nit-fabric-type") == "probe"
+            and (s.get("status") or {}).get("url")
+        ]
+
+    def discover_all(self, project_id: str, parent_id: str = "") -> dict[str, Any]:
         """Orchestrates comprehensive GCP sovereignty mapping."""
-        unverified_sources: List[Dict[str, str]] = []
+        unverified_sources: list[dict[str, str]] = []
 
         def _optional(source: str, fn, default: Any):
             try:
@@ -417,7 +430,7 @@ class GCPDiscoverer:
         )
 
         # Mandatory sources raise RuntimeError directly on failure.
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "gcp_firewall_rules": self.get_project_firewall_rules(project_id),
             "gcp_iam_policies": self.get_project_iam_policy(project_id),
             "gcp_instances": self.get_instances(project_id, project_oslogin_enabled=project_oslogin),
@@ -462,6 +475,11 @@ class GCPDiscoverer:
             "nat_gateways": _optional(
                 "nat_gateways",
                 lambda: self.get_nat_gateways(project_id),
+                None,
+            ),
+            "gcp_probes": _optional(
+                "gcp_probes",
+                lambda: self.get_probes(project_id),
                 None,
             ),
         }

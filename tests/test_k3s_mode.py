@@ -222,9 +222,10 @@ class TestK3sDiscovery(unittest.TestCase):
             output = os.path.join(tmp, "context.json")
             Path(output).write_text("{}")  # stale report from an earlier run
             argv = ["discover.py", "--mode", "k3s", "--output", output]
-            with patch("sys.argv", argv), patch("subprocess.run", **run_kwargs):
-                with self.assertRaises(SystemExit) as ctx:
-                    discover.main()
+            with (
+                patch("sys.argv", argv), patch("subprocess.run", **run_kwargs), self.assertRaises(SystemExit) as ctx
+            ):
+                discover.main()
             self.assertNotEqual(ctx.exception.code, 0)
             self.assertFalse(os.path.exists(output))
 

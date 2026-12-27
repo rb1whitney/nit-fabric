@@ -1,5 +1,5 @@
 import subprocess
-import sys
+
 
 class PreFlightChecker:
     """Verifies environment readiness for nit-fabric operations."""

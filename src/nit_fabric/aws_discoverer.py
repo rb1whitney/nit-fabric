@@ -5,8 +5,9 @@ An empty list therefore always means "asked, and there are none"."""
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List
+from typing import Any
 
 try:
     import boto3
@@ -30,13 +31,13 @@ def _error_code(error: Exception) -> str:
     return getattr(error, "response", {}).get("Error", {}).get("Code", "")
 
 
-def _as_list(value: Any) -> List[Any]:
+def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
 class AWSDiscoverer:
     def __init__(self) -> None:
-        self._clients: Dict[str, Any] = {}
+        self._clients: dict[str, Any] = {}
 
     def _client(self, service: str) -> Any:
         if boto3 is None:
@@ -46,15 +47,15 @@ class AWSDiscoverer:
             self._clients[service] = boto3.client(service, config=config)
         return self._clients[service]
 
-    def _pages(self, service: str, operation: str, key: str, **params: Any) -> List[Dict[str, Any]]:
+    def _pages(self, service: str, operation: str, key: str, **params: Any) -> list[dict[str, Any]]:
         pages = self._client(service).get_paginator(operation).paginate(**params)
         return [item for page in pages for item in page.get(key, [])]
 
     @staticmethod
-    def _tags(resource: Dict[str, Any]) -> Dict[str, str]:
+    def _tags(resource: dict[str, Any]) -> dict[str, str]:
         return {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
 
-    def get_account(self) -> Dict[str, Any]:
+    def get_account(self) -> dict[str, Any]:
         identity = self._client("sts").get_caller_identity()
         return {
             "account_id": identity["Account"],
@@ -64,13 +65,13 @@ class AWSDiscoverer:
 
     # --- network ---
 
-    def get_vpcs(self) -> List[Dict[str, Any]]:
+    def get_vpcs(self) -> list[dict[str, Any]]:
         """Every VPC, tagged or not: an audit that skips untagged ones misses what nobody manages."""
         logged = {
             log["ResourceId"] for log in self._pages("ec2", "describe_flow_logs", "FlowLogs")
             if log.get("FlowLogStatus") == "ACTIVE"
         }
-        endpoints: Dict[str, List[Dict[str, Any]]] = {}
+        endpoints: dict[str, list[dict[str, Any]]] = {}
         for endpoint in self._pages("ec2", "describe_vpc_endpoints", "VpcEndpoints"):
             endpoints.setdefault(endpoint["VpcId"], []).append({
                 "Service": endpoint["ServiceName"],
@@ -90,7 +91,7 @@ class AWSDiscoverer:
             for vpc in self._pages("ec2", "describe_vpcs", "Vpcs")
         ]
 
-    def get_security_groups(self) -> List[Dict[str, Any]]:
+    def get_security_groups(self) -> list[dict[str, Any]]:
         groups = []
         for group in self._pages("ec2", "describe_security_groups", "SecurityGroups"):
             open_ports = []
@@ -106,14 +107,14 @@ class AWSDiscoverer:
             })
         return groups
 
-    def get_nat_gateways(self) -> List[Dict[str, Any]]:
+    def get_nat_gateways(self) -> list[dict[str, Any]]:
         return [
             {"name": nat["NatGatewayId"], "vpc_id": nat["VpcId"], "region": self._client("ec2").meta.region_name}
             for nat in self._pages("ec2", "describe_nat_gateways", "NatGateways") if nat["State"] == "available"
         ]
 
-    def get_transit_gateways(self) -> List[Dict[str, Any]]:
-        attachments: Dict[str, List[Dict[str, Any]]] = {}
+    def get_transit_gateways(self) -> list[dict[str, Any]]:
+        attachments: dict[str, list[dict[str, Any]]] = {}
         for item in self._pages("ec2", "describe_transit_gateway_vpc_attachments", "TransitGatewayVpcAttachments"):
             attachments.setdefault(item["TransitGatewayId"], []).append({
                 "attachment_id": item["TransitGatewayAttachmentId"],
@@ -126,7 +127,7 @@ class AWSDiscoverer:
             for tgw in self._pages("ec2", "describe_transit_gateways", "TransitGateways")
         ]
 
-    def get_direct_connect_gateways(self) -> List[Dict[str, Any]]:
+    def get_direct_connect_gateways(self) -> list[dict[str, Any]]:
         gateways = []
         for gateway in self._pages(
             "directconnect", "describe_direct_connect_gateways", "directConnectGateways"
@@ -146,7 +147,7 @@ class AWSDiscoverer:
             })
         return gateways
 
-    def get_route_tables(self) -> List[Dict[str, Any]]:
+    def get_route_tables(self) -> list[dict[str, Any]]:
         targets = ("GatewayId", "TransitGatewayId", "VpcPeeringConnectionId", "NatGatewayId", "NetworkInterfaceId")
         return [
             {
@@ -170,7 +171,7 @@ class AWSDiscoverer:
 
     # --- data ---
 
-    def get_s3_account_block(self, account_id: str) -> List[Dict[str, Any]]:
+    def get_s3_account_block(self, account_id: str) -> list[dict[str, Any]]:
         try:
             block = self._client("s3control").get_public_access_block(AccountId=account_id)
             settings = block["PublicAccessBlockConfiguration"]
@@ -181,11 +182,11 @@ class AWSDiscoverer:
         return [{"name": account_id, "enabled": self._blocks_everything(settings)}]
 
     @staticmethod
-    def _blocks_everything(settings: Dict[str, bool]) -> bool:
+    def _blocks_everything(settings: dict[str, bool]) -> bool:
         names = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
         return all(settings.get(name) for name in names)
 
-    def get_s3_buckets(self) -> List[Dict[str, Any]]:
+    def get_s3_buckets(self) -> list[dict[str, Any]]:
         s3 = self._client("s3")
         buckets = []
         for bucket in s3.list_buckets().get("Buckets", []):
@@ -205,7 +206,7 @@ class AWSDiscoverer:
             })
         return buckets
 
-    def get_ebs_volumes(self) -> List[Dict[str, Any]]:
+    def get_ebs_volumes(self) -> list[dict[str, Any]]:
         return [
             {"name": volume["VolumeId"], "encrypted": volume["Encrypted"]}
             for volume in self._pages("ec2", "describe_volumes", "Volumes")
@@ -213,7 +214,7 @@ class AWSDiscoverer:
 
     # --- identity ---
 
-    def get_iam_summary(self) -> List[Dict[str, Any]]:
+    def get_iam_summary(self) -> list[dict[str, Any]]:
         summary = self._client("iam").get_account_summary()["SummaryMap"]
         return [{
             "name": "account",
@@ -221,7 +222,7 @@ class AWSDiscoverer:
             "root_mfa_enabled": summary["AccountMFAEnabled"] > 0,
         }]
 
-    def get_access_keys(self) -> List[Dict[str, Any]]:
+    def get_access_keys(self) -> list[dict[str, Any]]:
         """Key IDs are left out on purpose: the user name is enough to act on."""
         now = datetime.now(timezone.utc)
         return [
@@ -230,7 +231,7 @@ class AWSDiscoverer:
             for key in self._pages("iam", "list_access_keys", "AccessKeyMetadata", UserName=user["UserName"])
         ]
 
-    def get_external_trust(self, account_id: str) -> List[Dict[str, Any]]:
+    def get_external_trust(self, account_id: str) -> list[dict[str, Any]]:
         """Roles that something outside this account can assume, and what is wrong with the trust, if anything."""
         found = []
         for role in self._pages("iam", "list_roles", "Roles"):
@@ -248,7 +249,7 @@ class AWSDiscoverer:
         return found
 
     @staticmethod
-    def _judge_trust(kind: str, value: str, conditions: Dict[str, Any], account_id: str) -> Dict[str, Any] | None:
+    def _judge_trust(kind: str, value: str, conditions: dict[str, Any], account_id: str) -> dict[str, Any] | None:
         if kind == "Federated":
             if ":oidc-provider/" not in value:
                 return {"kind": "federated", "problem": None}
@@ -270,7 +271,7 @@ class AWSDiscoverer:
 
     # --- detection ---
 
-    def get_cloudtrails(self) -> List[Dict[str, Any]]:
+    def get_cloudtrails(self) -> list[dict[str, Any]]:
         client = self._client("cloudtrail")
         return [
             {"name": trail["Name"], "multi_region": trail.get("IsMultiRegionTrail", False)}
@@ -278,20 +279,20 @@ class AWSDiscoverer:
             if client.get_trail_status(Name=trail["TrailARN"])["IsLogging"]
         ]
 
-    def get_guardduty_detectors(self) -> List[Dict[str, Any]]:
+    def get_guardduty_detectors(self) -> list[dict[str, Any]]:
         client = self._client("guardduty")
         return [
             {"name": detector} for detector in self._pages("guardduty", "list_detectors", "DetectorIds")
             if client.get_detector(DetectorId=detector)["Status"] == "ENABLED"
         ]
 
-    def get_config_recorders(self) -> List[Dict[str, Any]]:
+    def get_config_recorders(self) -> list[dict[str, Any]]:
         status = self._client("config").describe_configuration_recorder_status()
         return [{"name": r["name"]} for r in status["ConfigurationRecordersStatus"] if r["recording"]]
 
     # --- compute ---
 
-    def get_eks_clusters(self) -> List[Dict[str, Any]]:
+    def get_eks_clusters(self) -> list[dict[str, Any]]:
         clusters = []
         for name in self._pages("eks", "list_clusters", "clusters"):
             cluster = self._client("eks").describe_cluster(name=name)["cluster"]
@@ -310,9 +311,26 @@ class AWSDiscoverer:
             })
         return clusters
 
-    def discover_all(self) -> Dict[str, Any]:
-        result: Dict[str, Any] = {}
-        unverified: List[Dict[str, str]] = []
+    def get_probes(self) -> list[dict[str, Any]]:
+        """Lambda functions tagged as nit-fabric probes that have a public URL."""
+        client = self._client("lambda")
+        probes = []
+        for function in self._pages("lambda", "list_functions", "Functions"):
+            try:
+                if client.list_tags(Resource=function["FunctionArn"]).get("Tags", {}).get("nit-fabric:type") != "probe":
+                    continue
+                url = client.get_function_url_config(FunctionName=function["FunctionName"])["FunctionUrl"]
+            except ClientError as error:
+                # No URL yet, or deleted since it was listed
+                if _error_code(error) != "ResourceNotFoundException":
+                    raise
+                continue
+            probes.append({"name": function["FunctionName"], "url": url, "cloud": "aws"})
+        return probes
+
+    def discover_all(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        unverified: list[dict[str, str]] = []
 
         def collect(source: str, query: Callable[[], Any]) -> None:
             try:
@@ -341,6 +359,7 @@ class AWSDiscoverer:
                 ("aws_guardduty_detectors", self.get_guardduty_detectors),
                 ("aws_config_recorders", self.get_config_recorders),
                 ("aws_eks_clusters", self.get_eks_clusters),
+                ("aws_probes", self.get_probes),
             ):
                 collect(source, query)
         result["unverified_sources"] = unverified

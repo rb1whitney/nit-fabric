@@ -1,9 +1,9 @@
 import importlib.util
 import json
-import unittest
-from unittest.mock import MagicMock, patch
-import sys
 import os
+import sys
+import unittest
+from unittest.mock import patch
 
 # Adjust path to import nit_fabric modules
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
@@ -176,6 +176,20 @@ class TestGCPDiscovery(unittest.TestCase):
     def setUp(self):
         self.discoverer = GCPDiscoverer()
 
+    def test_values_that_look_like_options_are_refused(self):
+        for value in ("--project=other", "-x", "a b", "good\n"):
+            with self.assertRaises(ValueError, msg=repr(value)):
+                self.discoverer._sanitize_string(value)
+        self.assertEqual(self.discoverer._sanitize_string("organizations/123"), "organizations/123")
+
+    @patch.object(GCPDiscoverer, "_run_cli")
+    def test_only_labelled_services_with_a_url_are_probes(self, mock_cli):
+        mock_cli.return_value = """[
+            {"metadata": {"name": "probe", "labels": {"nit-fabric-type": "probe"}}, "status": {"url": "https://p"}},
+            {"metadata": {"name": "starting", "labels": {"nit-fabric-type": "probe"}}, "status": {}},
+            {"metadata": {"name": "web"}, "status": {"url": "https://w"}}]"""
+        self.assertEqual(self.discoverer.get_probes("p"), [{"name": "probe", "url": "https://p", "cloud": "gcp"}])
+
     @patch.object(GCPDiscoverer, "_run_cli")
     def test_shared_vpc_resolver(self, mock_cli):
         """Verify host and service project subnets are mapped correctly."""
@@ -307,6 +321,8 @@ class TestGCPDiscovery(unittest.TestCase):
             # get_logging_sinks
             '[]',
             # get_nat_gateways
+            '[]',
+            # get_probes
             '[]',
             # get_hierarchical_firewalls
             '[]',

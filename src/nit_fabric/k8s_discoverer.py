@@ -3,7 +3,7 @@
 import json
 import logging
 import subprocess
-from typing import Any, Dict, List
+from typing import Any
 
 logger = logging.getLogger("nit-fabric.discovery.k8s")
 
@@ -43,7 +43,7 @@ class K8sDiscoverer:
         self.namespace = namespace
         self.root_namespace = root_namespace
 
-    def _run_get(self, cmd: List[str]) -> Dict[str, Any]:
+    def _run_get(self, cmd: list[str]) -> dict[str, Any]:
         logger.debug(f"Executing CLI command: {' '.join(cmd)}")
         # Any failure raises: an empty list would be indistinguishable from an empty cluster
         try:
@@ -59,22 +59,22 @@ class K8sDiscoverer:
         except (json.JSONDecodeError, TypeError) as e:
             raise RuntimeError(f"kubectl returned unreadable output: {' '.join(cmd)}") from e
 
-    def _get(self, resource: str, namespace: str) -> List[Dict[str, Any]]:
+    def _get(self, resource: str, namespace: str) -> list[dict[str, Any]]:
         data = self._run_get(["kubectl", "get", resource, "-n", namespace, "-o", "json"])
         try:
             return data["items"]
         except (KeyError, TypeError) as e:
             raise RuntimeError(f"kubectl returned unreadable items for {resource}") from e
 
-    def _get_cluster(self, resource: str) -> List[Dict[str, Any]]:
+    def _get_cluster(self, resource: str) -> list[dict[str, Any]]:
         data = self._run_get(["kubectl", "get", resource, "-o", "json"])
         try:
             return data["items"]
         except (KeyError, TypeError) as e:
             raise RuntimeError(f"kubectl returned unreadable items for {resource}") from e
 
-    def discover_all(self) -> Dict[str, Any]:
-        mesh: Dict[str, Any] = {"namespace": self.namespace}
+    def discover_all(self) -> dict[str, Any]:
+        mesh: dict[str, Any] = {"namespace": self.namespace}
         mesh["namespace_obj"] = self._run_get(["kubectl", "get", "namespace", self.namespace, "-o", "json"])
         for key, resource in APP_RESOURCES.items():
             mesh[key] = self._get(resource, self.namespace)

@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, Any, List, Tuple
+from typing import Any
 
 logger = logging.getLogger("nit-fabric.sovereignty")
 
@@ -27,11 +27,11 @@ AWS_EVIDENCE_KEYS = ("aws_s3_buckets", "vpcs", "aws_cidrs")
 
 
 class SovereigntyGovernor:
-    def __init__(self, allowed_regions: List[str] = None):
+    def __init__(self, allowed_regions: list[str] | None = None):
         # Default to US/EU regions if not specified
         self.allowed_regions = allowed_regions or ["us-central1", "us-east1", "us-west1", "europe-west1"]
 
-    def calculate_score(self, context: Dict[str, Any]) -> Dict[str, Any]:
+    def calculate_score(self, context: dict[str, Any]) -> dict[str, Any]:
         """Calculates a sovereignty score from 0 to 100 with detailed weights."""
         if context.get("mode") == "k3s":
             return self._score_k8s_mesh(context.get("k8s_mesh") or {})
@@ -223,7 +223,7 @@ class SovereigntyGovernor:
         }
 
     @staticmethod
-    def _check_aws(context: Dict[str, Any]) -> List[Tuple[str, int, str]]:
+    def _check_aws(context: dict[str, Any]) -> list[tuple[str, int, str]]:
         """Each finding is (dimension, penalty, tip). Sources that were not collected are handled by the caller."""
         found = []
         for group in context.get("aws_security_groups", []):
@@ -258,7 +258,7 @@ class SovereigntyGovernor:
             found.append(("identity", 10, "GuardDuty is off in this region."))
         return found
 
-    def _score_k8s_mesh(self, mesh: Dict[str, Any]) -> Dict[str, Any]:
+    def _score_k8s_mesh(self, mesh: dict[str, Any]) -> dict[str, Any]:
         """Scores a k3s mesh. Every control is mandatory: one failure is NON_COMPLIANT."""
         pods = [
             p for p in mesh.get("pods", [])
@@ -286,7 +286,7 @@ class SovereigntyGovernor:
             mtls + authz + network + sidecars + control_plane + secrets + quotas + admission,
         )
 
-    def _k8s_result(self, network: float, identity: float, transport: float, tips: List[str]) -> Dict[str, Any]:
+    def _k8s_result(self, network: float, identity: float, transport: float, tips: list[str]) -> dict[str, Any]:
         score = (network * 0.30) + (identity * 0.30) + (transport * 0.40)
         return {
             "sovereignty_score": round(score, 1),
@@ -300,11 +300,11 @@ class SovereigntyGovernor:
         }
 
     @staticmethod
-    def _ref(kind: str, obj: Dict[str, Any]) -> str:
+    def _ref(kind: str, obj: dict[str, Any]) -> str:
         meta = obj.get("metadata", {})
         return f"{kind} {meta.get('namespace')}/{meta.get('name')}"
 
-    def _check_mtls(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_mtls(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         local = mesh.get("peer_authentications", [])
         everywhere = local + mesh.get("mesh_peer_authentications", [])
@@ -331,7 +331,7 @@ class SovereigntyGovernor:
                     )
         return tips
 
-    def _check_authorization(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_authorization(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         local = mesh.get("authorization_policies", [])
         everywhere = local + mesh.get("mesh_authorization_policies", [])
@@ -356,7 +356,7 @@ class SovereigntyGovernor:
                 tips.append(f"Authorization: {self._ref('AuthorizationPolicy', policy)} allows all requests.")
         return tips
 
-    def _check_network_policies(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_network_policies(self, mesh: dict[str, Any]) -> list[str]:
         for policy in mesh.get("network_policies", []):
             spec = policy.get("spec", {})
             if (not spec.get("podSelector")
@@ -365,7 +365,7 @@ class SovereigntyGovernor:
                 return []
         return ["Network: no default-deny ingress NetworkPolicy."]
 
-    def _check_sidecars(self, pods: List[Dict[str, Any]]) -> List[str]:
+    def _check_sidecars(self, pods: list[dict[str, Any]]) -> list[str]:
         tips = []
         for pod in pods:
             status = pod.get("status", {})
@@ -398,7 +398,7 @@ class SovereigntyGovernor:
         except ValueError:
             return None
 
-    def _check_control_plane(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_control_plane(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         if "istio_deployments" in mesh:
             deploys = {d.get("metadata", {}).get("name"): d for d in mesh.get("istio_deployments", [])}
@@ -418,7 +418,7 @@ class SovereigntyGovernor:
                         )
         return tips
 
-    def _check_secrets(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_secrets(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         for css in mesh.get("cluster_secret_stores", []):
             conds = css.get("status", {}).get("conditions", [])
@@ -432,7 +432,7 @@ class SovereigntyGovernor:
                 tips.append(f"Secrets: {self._ref('ExternalSecret', es)} is not Ready.")
         return tips
 
-    def _check_quotas_and_events(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_quotas_and_events(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         for rq in mesh.get("resource_quotas", []):
             status = rq.get("status", {})
@@ -459,7 +459,7 @@ class SovereigntyGovernor:
                     tips.append(f"Admission: FailedCreate event blocked by {reason_key}: {msg[:120]}")
         return tips
 
-    def _check_admission(self, mesh: Dict[str, Any]) -> List[str]:
+    def _check_admission(self, mesh: dict[str, Any]) -> list[str]:
         tips = []
         ns_obj = mesh.get("namespace_obj")
         if isinstance(ns_obj, dict):
@@ -472,12 +472,12 @@ class SovereigntyGovernor:
                 tips.append(
                     f"Admission: Namespace {ns_name} lacks pod-security.kubernetes.io/enforce=restricted|baseline."
                 )
-        if "mutating_webhooks" in mesh:
-            if not any("istio" in (w.get("metadata", {}).get("name") or "").lower()
-                       for w in mesh.get("mutating_webhooks", [])):
-                tips.append("Admission: no Istio MutatingWebhookConfiguration found for mesh injection.")
-        if "validating_webhooks" in mesh:
-            if not any("istio" in (w.get("metadata", {}).get("name") or "").lower()
-                       for w in mesh.get("validating_webhooks", [])):
-                tips.append("Admission: no Istio ValidatingWebhookConfiguration found for mesh policy validation.")
+        if "mutating_webhooks" in mesh and not any(
+            "istio" in (w.get("metadata", {}).get("name") or "").lower() for w in mesh.get("mutating_webhooks", [])
+        ):
+            tips.append("Admission: no Istio MutatingWebhookConfiguration found for mesh injection.")
+        if "validating_webhooks" in mesh and not any(
+            "istio" in (w.get("metadata", {}).get("name") or "").lower() for w in mesh.get("validating_webhooks", [])
+        ):
+            tips.append("Admission: no Istio ValidatingWebhookConfiguration found for mesh policy validation.")
         return tips

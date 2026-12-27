@@ -63,6 +63,9 @@ def healthy():
         "ListDetectors": {"DetectorIds": ["d-1"]},
         "GetDetector": {"Status": "ENABLED"},
         "DescribeConfigurationRecorderStatus": {"ConfigurationRecordersStatus": [{"name": "r", "recording": True}]},
+        "ListFunctions": {"Functions": [{"FunctionName": "probe", "FunctionArn": "arn:probe"}]},
+        "ListTags": {"Tags": {"nit-fabric:type": "probe"}},
+        "GetFunctionUrlConfig": {"FunctionUrl": "https://probe.example/"},
         "ListClusters": {"clusters": ["eks-1"]},
         "DescribeCluster": {"cluster": {
             "version": "1.36", "encryptionConfig": [{"resources": ["secrets"]}],
@@ -119,6 +122,14 @@ class TestAWSDiscovery(unittest.TestCase):
         self.assertEqual(found["transit_gateways"][0]["attachments"][0]["vpc_id"], "vpc-1")
         self.assertEqual(found["direct_connect_gateways"][0]["associations"][0]["associated_gateway_id"], "tgw-1")
         self.assertEqual(found["route_tables"][0]["routes"][0]["target"], "nat-1")
+
+    def test_only_tagged_functions_with_a_url_are_probes(self):
+        self.assertEqual(scan()["aws_probes"], [{"name": "probe", "url": "https://probe.example/", "cloud": "aws"}])
+        self.assertEqual(scan(ListTags={"Tags": {}})["aws_probes"], [])
+        self.assertEqual(scan(GetFunctionUrlConfig=error("ResourceNotFoundException"))["aws_probes"], [])
+        refused = scan(ListFunctions=error("AccessDeniedException"))
+        self.assertNotIn("aws_probes", refused)
+        self.assertEqual([u["source"] for u in refused["unverified_sources"]], ["aws_probes"])
 
     def test_access_key_ids_never_reach_the_report(self):
         self.assertNotIn("AKIASECRET", str(scan()))
