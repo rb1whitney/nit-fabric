@@ -116,19 +116,93 @@ class TestK3sScoring(unittest.TestCase):
         res = SovereigntyGovernor().calculate_score({})
         self.assertEqual(res["sovereignty_score"], 100.0)
 
+    def test_control_plane_and_cni_unhealthy(self):
+        mesh = healthy_mesh()
+        mesh["istio_deployments"] = [obj("istiod", namespace="istio-system", status={"availableReplicas": 0})]
+        self.assert_non_compliant(mesh, "istiod")
+
+        mesh2 = healthy_mesh()
+        mesh2["istio_daemonsets"] = [obj(
+            "istio-cni-node", namespace="istio-system",
+            status={"desiredNumberScheduled": 1, "numberReady": 0},
+        )]
+        self.assert_non_compliant(mesh2, "istio-cni-node")
+
+    def test_secrets_not_ready(self):
+        mesh = healthy_mesh()
+        mesh["cluster_secret_stores"] = [obj(
+            "openbao-local", namespace="", status={"conditions": [{"type": "Ready", "status": "False"}]},
+        )]
+        self.assert_non_compliant(mesh, "openbao-local")
+
+        mesh2 = healthy_mesh()
+        mesh2["external_secrets"] = [obj(
+            "edge-gateway-secrets", status={"conditions": [{"type": "Ready", "status": "False"}]},
+        )]
+        self.assert_non_compliant(mesh2, "edge-gateway-secrets")
+
+    def test_quota_over_limit_and_failed_create_event(self):
+        mesh = healthy_mesh()
+        mesh["resource_quotas"] = [obj(
+            "cloud-boot-app-workload-quota",
+            status={"hard": {"limits.cpu": "4"}, "used": {"limits.cpu": "10400m"}},
+        )]
+        self.assert_non_compliant(mesh, "exceeds hard limit")
+
+        mesh2 = healthy_mesh()
+        mesh2["events"] = [{"reason": "FailedCreate", "message": 'violates PodSecurity "restricted:latest"'}]
+        self.assert_non_compliant(mesh2, "PodSecurity")
+
+    def test_admission_and_mesh_join_guardrails(self):
+        mesh = healthy_mesh()
+        mesh["namespace_obj"] = {"metadata": {"name": NS, "labels": {}}}
+        self.assert_non_compliant(mesh, "istio-injection")
+        self.assert_non_compliant(mesh, "pod-security.kubernetes.io/enforce")
+
+        mesh2 = healthy_mesh()
+        mesh2["mutating_webhooks"] = []
+        mesh2["validating_webhooks"] = []
+        self.assert_non_compliant(mesh2, "MutatingWebhookConfiguration")
+        self.assert_non_compliant(mesh2, "ValidatingWebhookConfiguration")
+
 
 def fake_kubectl(mesh):
     def run(cmd, **_kwargs):
-        resource, namespace = cmd[2], cmd[4]
+        resource = cmd[2]
+        if resource == "namespace":
+            ns_obj = mesh.get("namespace_obj") or {
+                "metadata": {
+                    "name": NS,
+                    "labels": {"istio-injection": "enabled", "pod-security.kubernetes.io/enforce": "restricted"},
+                }
+            }
+            return MagicMock(returncode=0, stdout=json.dumps(copy.deepcopy(ns_obj)), stderr="")
+        namespace = cmd[4] if len(cmd) > 4 and cmd[3] == "-n" else None
+        base = resource.split(".")[0]
         key = {
             "peerauthentications": "peer_authentications",
             "authorizationpolicies": "authorization_policies",
             "networkpolicies": "network_policies",
             "virtualservices": "virtual_services",
-        }.get(resource.split(".")[0], resource.split(".")[0])
-        if namespace == "istio-system":
+            "resourcequotas": "resource_quotas",
+            "externalsecrets": "external_secrets",
+            "clustersecretstores": "cluster_secret_stores",
+            "mutatingwebhookconfigurations": "mutating_webhooks",
+            "validatingwebhookconfigurations": "validating_webhooks",
+            "deployments": "istio_deployments",
+            "daemonsets": "istio_daemonsets",
+        }.get(base, base)
+        if namespace == "istio-system" and key in ("peer_authentications", "authorization_policies"):
             key = f"mesh_{key}"
-        return MagicMock(returncode=0, stdout=json.dumps({"items": copy.deepcopy(mesh[key])}), stderr="")
+        defaults = {
+            "istio_deployments": [obj("istiod", namespace="istio-system", status={"availableReplicas": 1})],
+            "istio_daemonsets": [obj("istio-cni-node", namespace="istio-system",
+                                     status={"desiredNumberScheduled": 1, "numberReady": 1})],
+            "mutating_webhooks": [obj("istio-sidecar-injector", namespace="")],
+            "validating_webhooks": [obj("istio-validator-istio-system", namespace="")],
+        }
+        items = mesh.get(key, defaults.get(key, []))
+        return MagicMock(returncode=0, stdout=json.dumps({"items": copy.deepcopy(items)}), stderr="")
     return run
 
 
@@ -138,7 +212,8 @@ class TestK3sDiscovery(unittest.TestCase):
             context = discover.CloudDiscoverer(mode="k3s").discover_all()
         self.assertEqual(context["mode"], "k3s")
         self.assertEqual(context["compliance_status"], "COMPLIANT", context["remediation_tips"])
-        self.assertEqual({c.args[0][4] for c in run.call_args_list}, {NS, "istio-system"})
+        seen_ns = {c.args[0][4] for c in run.call_args_list if len(c.args[0]) > 4 and c.args[0][3] == "-n"}
+        self.assertEqual(seen_ns, {NS, "istio-system"})
 
     def run_discover_main(self, **run_kwargs):
         with tempfile.TemporaryDirectory() as tmp:

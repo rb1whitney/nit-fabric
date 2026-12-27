@@ -87,12 +87,16 @@ class SovereigntyGovernor:
         authz = self._check_authorization(mesh)
         network = self._check_network_policies(mesh)
         sidecars = self._check_sidecars(pods)
+        control_plane = self._check_control_plane(mesh)
+        secrets = self._check_secrets(mesh)
+        quotas = self._check_quotas_and_events(mesh)
+        admission = self._check_admission(mesh)
 
         return self._k8s_result(
-            0.0 if network else 100.0,
-            0.0 if authz else 100.0,
-            0.0 if (mtls or sidecars) else 100.0,
-            mtls + authz + network + sidecars,
+            0.0 if (network or quotas) else 100.0,
+            0.0 if (authz or secrets or admission) else 100.0,
+            0.0 if (mtls or sidecars or control_plane) else 100.0,
+            mtls + authz + network + sidecars + control_plane + secrets + quotas + admission,
         )
 
     def _k8s_result(self, network: float, identity: float, transport: float, tips: List[str]) -> Dict[str, Any]:
@@ -182,4 +186,111 @@ class SovereigntyGovernor:
             statuses = status.get("containerStatuses", []) + status.get("initContainerStatuses", [])
             if not any(c.get("name") == "istio-proxy" and c.get("ready") is True for c in statuses):
                 tips.append(f"Sidecar: {self._ref('Pod', pod)} has no ready istio-proxy.")
+        return tips
+
+    @staticmethod
+    def _parse_quantity(value: Any) -> float | None:
+        if value is None:
+            return None
+        s = str(value).strip()
+        if not s:
+            return None
+        units = {
+            "m": 1e-3,
+            "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3, "Ti": 1024 ** 4,
+            "K": 1e3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12,
+        }
+        for suffix, mult in units.items():
+            if s.endswith(suffix):
+                try:
+                    return float(s[: -len(suffix)]) * mult
+                except ValueError:
+                    return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    def _check_control_plane(self, mesh: Dict[str, Any]) -> List[str]:
+        tips = []
+        if "istio_deployments" in mesh:
+            deploys = {d.get("metadata", {}).get("name"): d for d in mesh.get("istio_deployments", [])}
+            istiod = deploys.get("istiod")
+            if not istiod or (istiod.get("status", {}).get("availableReplicas") or 0) < 1:
+                tips.append("ControlPlane: Deployment istio-system/istiod has no available replicas.")
+        if "istio_daemonsets" in mesh:
+            for ds in mesh.get("istio_daemonsets", []):
+                name = ds.get("metadata", {}).get("name", "")
+                if "cni" in name:
+                    st = ds.get("status", {})
+                    desired = st.get("desiredNumberScheduled") or 0
+                    ready = st.get("numberReady") or 0
+                    if desired < 1 or ready < desired:
+                        tips.append(
+                            f"ControlPlane: {self._ref('DaemonSet', ds)} ready {ready}/{desired}."
+                        )
+        return tips
+
+    def _check_secrets(self, mesh: Dict[str, Any]) -> List[str]:
+        tips = []
+        for css in mesh.get("cluster_secret_stores", []):
+            conds = css.get("status", {}).get("conditions", [])
+            ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+            if not ready:
+                tips.append(f"Secrets: ClusterSecretStore {css.get('metadata', {}).get('name')} is not Ready.")
+        for es in mesh.get("external_secrets", []):
+            conds = es.get("status", {}).get("conditions", [])
+            ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds)
+            if not ready:
+                tips.append(f"Secrets: {self._ref('ExternalSecret', es)} is not Ready.")
+        return tips
+
+    def _check_quotas_and_events(self, mesh: Dict[str, Any]) -> List[str]:
+        tips = []
+        for rq in mesh.get("resource_quotas", []):
+            status = rq.get("status", {})
+            hard = status.get("hard") or rq.get("spec", {}).get("hard") or {}
+            used = status.get("used") or {}
+            for key, hard_val in hard.items():
+                if key not in used:
+                    continue
+                h = self._parse_quantity(hard_val)
+                u = self._parse_quantity(used[key])
+                if h is not None and u is not None and u > h:
+                    tips.append(
+                        f"Quota: {self._ref('ResourceQuota', rq)} {key} used {used[key]} exceeds hard limit {hard_val}."
+                    )
+        seen = set()
+        for ev in mesh.get("events", []):
+            if ev.get("reason") != "FailedCreate":
+                continue
+            msg = str(ev.get("message") or "")
+            if "PodSecurity" in msg or "exceeded quota" in msg:
+                reason_key = "PodSecurity" if "PodSecurity" in msg else "ResourceQuota"
+                if reason_key not in seen:
+                    seen.add(reason_key)
+                    tips.append(f"Admission: FailedCreate event blocked by {reason_key}: {msg[:120]}")
+        return tips
+
+    def _check_admission(self, mesh: Dict[str, Any]) -> List[str]:
+        tips = []
+        ns_obj = mesh.get("namespace_obj")
+        if isinstance(ns_obj, dict):
+            labels = ns_obj.get("metadata", {}).get("labels") or {}
+            ns_name = ns_obj.get("metadata", {}).get("name") or mesh.get("namespace")
+            if labels.get("istio-injection") != "enabled" and not labels.get("istio.io/rev"):
+                tips.append(f"Admission: Namespace {ns_name} lacks istio-injection=enabled (or istio.io/rev) label.")
+            enforce = labels.get("pod-security.kubernetes.io/enforce")
+            if enforce not in ("restricted", "baseline"):
+                tips.append(
+                    f"Admission: Namespace {ns_name} lacks pod-security.kubernetes.io/enforce=restricted|baseline."
+                )
+        if "mutating_webhooks" in mesh:
+            if not any("istio" in (w.get("metadata", {}).get("name") or "").lower()
+                       for w in mesh.get("mutating_webhooks", [])):
+                tips.append("Admission: no Istio MutatingWebhookConfiguration found for mesh injection.")
+        if "validating_webhooks" in mesh:
+            if not any("istio" in (w.get("metadata", {}).get("name") or "").lower()
+                       for w in mesh.get("validating_webhooks", [])):
+                tips.append("Admission: no Istio ValidatingWebhookConfiguration found for mesh policy validation.")
         return tips
