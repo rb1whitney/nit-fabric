@@ -1,7 +1,30 @@
 import logging
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
 
 logger = logging.getLogger("nit-fabric.sovereignty")
+
+MANDATORY_GCP_KEYS = (
+    "gcp_firewall_rules",
+    "gcp_iam_policies",
+    "gcp_instances",
+    "gke_clusters",
+    "gcp_subnets",
+)
+MANDATORY_AWS_KEYS = (
+    "vpcs",
+    "aws_security_groups",
+    "aws_s3_account_block",
+    "aws_s3_buckets",
+    "aws_iam_summary",
+    "aws_access_keys",
+    "aws_external_trust",
+    "aws_cloudtrails",
+    "aws_guardduty_detectors",
+    "aws_eks_clusters",
+)
+MAX_KEY_AGE_DAYS = 90
+AWS_EVIDENCE_KEYS = ("aws_s3_buckets", "vpcs", "aws_cidrs")
+
 
 class SovereigntyGovernor:
     def __init__(self, allowed_regions: List[str] = None):
@@ -13,10 +36,54 @@ class SovereigntyGovernor:
         if context.get("mode") == "k3s":
             return self._score_k8s_mesh(context.get("k8s_mesh") or {})
 
+        unverified_sources = list(context.get("unverified_sources") or [])
+        has_aws = any(k in context and isinstance(context.get(k), list) for k in AWS_EVIDENCE_KEYS)
+        has_any_gcp = any(
+            k.startswith("gcp_") or k == "gke_clusters"
+            for k in context
+        )
+
+        # Empty context or missing evidence must never score 100.0 / COMPLIANT.
+        if not has_aws and not has_any_gcp:
+            return {
+                "sovereignty_score": 0.0,
+                "dimensions": {
+                    "network_isolation": 0.0,
+                    "identity_isolation": 0.0,
+                    "data_locality": 0.0
+                },
+                "compliance_status": "UNVERIFIED",
+                "unverified_sources": unverified_sources,
+                "remediation_tips": ["Evidence: no cloud discovery evidence present; cannot verify compliance."]
+            }
+
+        if has_any_gcp:
+            missing_mandatory = [
+                k for k in MANDATORY_GCP_KEYS
+                if k not in context or not isinstance(context.get(k), list)
+            ]
+            if missing_mandatory:
+                return {
+                    "sovereignty_score": 0.0,
+                    "dimensions": {
+                        "network_isolation": 0.0,
+                        "identity_isolation": 0.0,
+                        "data_locality": 0.0
+                    },
+                    "compliance_status": "UNVERIFIED",
+                    "unverified_sources": unverified_sources + [
+                        {"source": k, "reason": "mandatory GCP evidence missing"} for k in missing_mandatory
+                    ],
+                    "remediation_tips": [
+                        f"Evidence: missing mandatory GCP source(s): {', '.join(missing_mandatory)}."
+                    ]
+                }
+
         network_score = 100.0
         identity_score = 100.0
         data_score = 100.0
         tips = []
+        posture_unverified = False
 
         # --- 1. Network Isolation (40% Weight) ---
         # Penalize for public IPs or wide open ingress
@@ -32,22 +99,94 @@ class SovereigntyGovernor:
             network_score = max(0.0, network_score - penalty)
             tips.append(f"Network: Enable Public Access Block for S3 Buckets: {', '.join([b['name'] for b in public_buckets])}.")
 
-        open_ingress = [r for r in context.get("gcp_firewall_rules", []) if "0.0.0.0/0" in r.get("source_ranges", [])]
+        open_ingress = [
+            r for r in context.get("gcp_firewall_rules", [])
+            if not r.get("disabled", False)
+            and str(r.get("direction", "INGRESS")).upper() == "INGRESS"
+            and str(r.get("action", "allow")).lower() != "deny"
+            and not r.get("denied")
+            and "0.0.0.0/0" in r.get("source_ranges", [])
+        ]
         if open_ingress:
             network_score = max(0.0, network_score - 40)
             tips.append(f"Network: Remove wide-open ingress (0.0.0.0/0) in firewall rules: {', '.join([r['name'] for r in open_ingress])}.")
 
         # --- 2. Identity Isolation (30% Weight) ---
-        # Penalize for overprivileged roles or disabled Workload Identity
-        gke_no_wi = [c for c in context.get("gke_clusters", []) if not c.get("workload_identity_enabled")]
+        # Penalize for overprivileged roles or GKE posture failures / unknowns.
+        gke_clusters = context.get("gke_clusters", [])
+        gke_no_wi = [c for c in gke_clusters if c.get("workload_identity_enabled") is False]
         if gke_no_wi:
             identity_score = max(0.0, identity_score - 50)
             tips.append(f"Identity: Enable GKE Workload Identity on cluster(s): {', '.join([c['name'] for c in gke_no_wi])}.")
 
-        owner_roles = [b for b in context.get("gcp_iam_policies", []) if b.get("role") in ["roles/owner", "roles/editor"]]
-        if owner_roles:
+        for c in gke_clusters:
+            cname = c.get("name", "unknown")
+            # Unknown posture fields prevent COMPLIANT without pretending they passed.
+            if c.get("workload_identity_enabled") is None:
+                posture_unverified = True
+                unverified_sources.append({"source": f"gke:{cname}.workload_identity_enabled", "reason": "field absent from cluster JSON"})
+                tips.append(f"GKE: Workload Identity posture unverified on cluster {cname}.")
+
+            binauth = c.get("binary_authorization")
+            if binauth is None:
+                posture_unverified = True
+                unverified_sources.append({"source": f"gke:{cname}.binary_authorization", "reason": "field absent from cluster JSON"})
+                tips.append(f"GKE: Binary Authorization posture unverified on cluster {cname}.")
+            elif binauth != "ENFORCED":
+                identity_score = max(0.0, identity_score - 30)
+                tips.append(f"GKE: Set Binary Authorization to ENFORCED on cluster {cname} (got {binauth}).")
+
+            priv_ep = c.get("private_endpoint_enabled")
+            if priv_ep is None:
+                posture_unverified = True
+                unverified_sources.append({"source": f"gke:{cname}.private_endpoint_enabled", "reason": "field absent from cluster JSON"})
+                tips.append(f"GKE: Private endpoint posture unverified on cluster {cname}.")
+            elif priv_ep is False:
+                network_score = max(0.0, network_score - 30)
+                tips.append(f"GKE: Enable private control-plane endpoint on cluster {cname}.")
+
+            man = c.get("master_authorized_networks_enabled")
+            if man is None:
+                posture_unverified = True
+                unverified_sources.append({"source": f"gke:{cname}.master_authorized_networks_enabled", "reason": "field absent from cluster JSON"})
+                tips.append(f"GKE: Master authorized networks posture unverified on cluster {cname}.")
+            elif man is False:
+                network_score = max(0.0, network_score - 20)
+                tips.append(f"GKE: Enable master authorized networks on cluster {cname}.")
+
+            db_enc = c.get("database_encryption_state")
+            if db_enc is None:
+                posture_unverified = True
+                unverified_sources.append({"source": f"gke:{cname}.database_encryption_state", "reason": "field absent from cluster JSON"})
+                tips.append(f"GKE: Database encryption posture unverified on cluster {cname}.")
+            elif db_enc != "ENCRYPTED":
+                data_score = max(0.0, data_score - 30)
+                tips.append(f"GKE: Enable etcd database encryption on cluster {cname} (got {db_enc}).")
+
+        # People need an owner; machines, groups and the public must not have such broad roles
+        broad = sorted({
+            member
+            for b in context.get("gcp_iam_policies", []) if b.get("role") in ("roles/owner", "roles/editor")
+            for member in b.get("members") or ["unknown member"]
+            if not member.startswith("user:")
+        })
+        if broad:
             identity_score = max(0.0, identity_score - 30)
-            tips.append("Identity: Restrict broad project-level Owner/Editor roles for service accounts.")
+            tips.append(f"Identity: Restrict broad project-level Owner/Editor roles: {', '.join(broad)}.")
+
+        aws_failed = False
+        if "aws_account" in context:
+            if any(key not in context for key in MANDATORY_AWS_KEYS):
+                posture_unverified = True
+            for dimension, penalty, tip in self._check_aws(context):
+                aws_failed = True
+                tips.append(f"AWS: {tip}")
+                if dimension == "network":
+                    network_score = max(0.0, network_score - penalty)
+                elif dimension == "identity":
+                    identity_score = max(0.0, identity_score - penalty)
+                else:
+                    data_score = max(0.0, data_score - penalty)
 
         # --- 3. Data Residency (30% Weight) ---
         # Check GCP subnets and resource locations
@@ -60,6 +199,17 @@ class SovereigntyGovernor:
         # Weighted calculation
         final_score = (network_score * 0.40) + (identity_score * 0.30) + (data_score * 0.30)
 
+        gke_posture_failed = bool(gke_no_wi) or any(
+            t.startswith("GKE: ") and "unverified" not in t
+            for t in tips
+        )
+        if final_score < 80 or gke_posture_failed or aws_failed:
+            status = "NON_COMPLIANT"
+        elif posture_unverified:
+            status = "UNVERIFIED"
+        else:
+            status = "COMPLIANT"
+
         return {
             "sovereignty_score": round(final_score, 1),
             "dimensions": {
@@ -67,9 +217,46 @@ class SovereigntyGovernor:
                 "identity_isolation": round(identity_score, 1),
                 "data_locality": round(data_score, 1)
             },
-            "compliance_status": "COMPLIANT" if final_score >= 80 else "NON_COMPLIANT",
+            "compliance_status": status,
+            "unverified_sources": unverified_sources,
             "remediation_tips": tips
         }
+
+    @staticmethod
+    def _check_aws(context: Dict[str, Any]) -> List[Tuple[str, int, str]]:
+        """Each finding is (dimension, penalty, tip). Sources that were not collected are handled by the caller."""
+        found = []
+        for group in context.get("aws_security_groups", []):
+            if group["open_to_world"]:
+                ports = ", ".join(group["open_to_world"])
+                found.append(("network", 40, f"Close security group {group['name']} ({group['id']}) to the internet: ports {ports}."))
+        for block in context.get("aws_s3_account_block", []):
+            if not block["enabled"]:
+                found.append(("network", 20, "Turn on S3 Block Public Access for the whole account."))
+        for cluster in context.get("aws_eks_clusters", []):
+            if cluster["public_to_world"]:
+                found.append(("network", 30, f"EKS {cluster['name']} API is open to the whole internet; restrict its CIDRs."))
+            if not cluster["secrets_encrypted"]:
+                found.append(("data", 30, f"Secrets of EKS {cluster['name']} are not encrypted with a KMS key."))
+        if context["aws_account"].get("signed_in_as_root"):
+            found.append(("identity", 50, "This machine is signed in as root; use a role or IAM Identity Center instead."))
+        for summary in context.get("aws_iam_summary", []):
+            if summary["root_keys_present"]:
+                found.append(("identity", 50, "Delete the access keys of the root user."))
+            if not summary["root_mfa_enabled"]:
+                found.append(("identity", 50, "Turn on MFA for the root user."))
+        for key in context.get("aws_access_keys", []):
+            if key["active"] and key["age_days"] > MAX_KEY_AGE_DAYS:
+                found.append(("identity", 30, f"Access key of user {key['user']} is {key['age_days']} days old, "
+                                              f"older than {MAX_KEY_AGE_DAYS} days; replace it with a role or rotate it."))
+        for trust in context.get("aws_external_trust", []):
+            if trust["problem"]:
+                found.append(("identity", 50, f"Role {trust['role']} trusts {trust['principal']}: {trust['problem']}."))
+        if context.get("aws_cloudtrails") == []:
+            found.append(("identity", 20, "No CloudTrail is logging, so nobody can see who did what."))
+        if context.get("aws_guardduty_detectors") == []:
+            found.append(("identity", 10, "GuardDuty is off in this region."))
+        return found
 
     def _score_k8s_mesh(self, mesh: Dict[str, Any]) -> Dict[str, Any]:
         """Scores a k3s mesh. Every control is mandatory: one failure is NON_COMPLIANT."""

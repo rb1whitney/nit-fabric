@@ -1,222 +1,347 @@
+"""Read-only discovery of one AWS account in one region.
+
+A source that could not be read is left out of the result and listed under `unverified_sources`.
+An empty list therefore always means "asked, and there are none"."""
+
+import json
 import logging
-import sys
-from typing import Dict, Any, List
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List
 
 try:
     import boto3
-    from botocore.exceptions import ClientError
+    from botocore.config import Config
+    from botocore.exceptions import BotoCoreError, ClientError
 except ImportError:
-    # Allow running in mocked/limited envs without crashing on imports
     boto3 = None
-    ClientError = Exception
+
+    class ClientError(Exception):
+        pass
+
+    class BotoCoreError(Exception):
+        pass
 
 logger = logging.getLogger("nit-fabric.discovery.aws")
 
+ANYWHERE = ("0.0.0.0/0", "::/0")
+
+
+def _error_code(error: Exception) -> str:
+    return getattr(error, "response", {}).get("Error", {}).get("Code", "")
+
+
+def _as_list(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else [value]
+
+
 class AWSDiscoverer:
-    def __init__(self):
-        if boto3 is not None:
-            try:
-                self.ec2 = boto3.client("ec2")
-                self.dx = boto3.client("directconnect")
-            except Exception as e:
-                logger.warning(f"Failed to initialize Boto3 clients: {e}. Live AWS discovery will be unavailable.")
-                self.ec2 = None
-                self.dx = None
-        else:
-            logger.warning("boto3 package not installed. Live AWS discovery is disabled.")
-            self.ec2 = None
-            self.dx = None
+    def __init__(self) -> None:
+        self._clients: Dict[str, Any] = {}
 
-    def _is_managed(self, tags: List[Dict[str, str]]) -> bool:
-        if not tags:
-            return False
-        for tag in tags:
-            if tag.get("Key") == "nit-fabric:managed" and tag.get("Value") == "true":
-                return True
-        return False
+    def _client(self, service: str) -> Any:
+        if boto3 is None:
+            raise RuntimeError("boto3 is not installed")
+        if service not in self._clients:
+            config = Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 3, "mode": "standard"})
+            self._clients[service] = boto3.client(service, config=config)
+        return self._clients[service]
 
-    def get_vpcs(self) -> List[Dict[str, Any]]:
-        if not self.ec2:
-            return []
-        try:
-            paginator = self.ec2.get_paginator("describe-vpcs")
-            vpcs = []
-            for page in paginator.paginate():
-                for vpc in page.get("Vpcs", []):
-                    # Filter based on tags
-                    if self._is_managed(vpc.get("Tags", [])):
-                        vpcs.append(vpc)
-            return vpcs
-        except ClientError as e:
-            logger.error(f"Error describing VPCs: {e}")
-            return []
+    def _pages(self, service: str, operation: str, key: str, **params: Any) -> List[Dict[str, Any]]:
+        pages = self._client(service).get_paginator(operation).paginate(**params)
+        return [item for page in pages for item in page.get(key, [])]
 
-    def get_transit_gateways(self) -> List[Dict[str, Any]]:
-        if not self.ec2:
-            return []
-        try:
-            tgws = []
-            # TGW paginators
-            paginator = self.ec2.get_paginator("describe-transit-gateways")
-            for page in paginator.paginate():
-                for tgw in page.get("TransitGateways", []):
-                    if self._is_managed(tgw.get("Tags", [])):
-                        tgw_id = tgw["TransitGatewayId"]
-                        
-                        # Get attachments
-                        attachments = []
-                        attach_paginator = self.ec2.get_paginator("describe-transit-gateway-vpc-attachments")
-                        for attach_page in attach_paginator.paginate(Filters=[{"Name": "transit-gateway-id", "Values": [tgw_id]}]):
-                            for attach in attach_page.get("TransitGatewayVpcAttachments", []):
-                                attachments.append({
-                                    "attachment_id": attach["TransitGatewayAttachmentId"],
-                                    "vpc_id": attach["VpcId"],
-                                    "subnet_ids": attach.get("SubnetIds", [])
-                                })
-                        
-                        tgws.append({
-                            "id": tgw_id,
-                            "state": tgw["State"],
-                            "attachments": attachments
-                        })
-            return tgws
-        except ClientError as e:
-            logger.error(f"Error describing Transit Gateways: {e}")
-            return []
+    @staticmethod
+    def _tags(resource: Dict[str, Any]) -> Dict[str, str]:
+        return {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
 
-    def get_direct_connect_gateways(self) -> List[Dict[str, Any]]:
-        if not self.dx:
-            return []
-        try:
-            dxgws = []
-            response = self.dx.describe_direct_connect_gateways()
-            for dxgw in response.get("directConnectGateways", []):
-                dxgw_id = dxgw["directConnectGatewayId"]
-                
-                # Fetch associations
-                assoc_resp = self.dx.describe_direct_connect_gateway_associations(directConnectGatewayId=dxgw_id)
-                associations = []
-                for assoc in assoc_resp.get("directConnectGatewayAssociations", []):
-                    associations.append({
-                        "associated_gateway_id": assoc.get("associatedGatewayId"),
-                        "association_state": assoc.get("associationState")
-                    })
-                
-                dxgws.append({
-                    "id": dxgw_id,
-                    "name": dxgw.get("directConnectGatewayName"),
-                    "associations": associations
-                })
-            return dxgws
-        except ClientError as e:
-            logger.error(f"Error describing DX Gateways: {e}")
-            return []
-
-    def get_route_tables_detailed(self) -> List[Dict[str, Any]]:
-        if not self.ec2:
-            return []
-        try:
-            paginator = self.ec2.get_paginator("describe-route-tables")
-            route_tables = []
-            for page in paginator.paginate():
-                for rt in page.get("RouteTables", []):
-                    if self._is_managed(rt.get("Tags", [])):
-                        associations = []
-                        for assoc in rt.get("Associations", []):
-                            associations.append({
-                                "subnet_id": assoc.get("SubnetId"),
-                                "main": assoc.get("Main", False),
-                                "route_table_association_id": assoc.get("RouteTableAssociationId")
-                            })
-                        
-                        routes = []
-                        for route in rt.get("Routes", []):
-                            target = (
-                                route.get("GatewayId") or 
-                                route.get("TransitGatewayId") or 
-                                route.get("VpcPeeringConnectionId") or 
-                                route.get("NatGatewayId") or 
-                                route.get("NetworkInterfaceId")
-                            )
-                            routes.append({
-                                "destination_cidr": route.get("DestinationCidrBlock"),
-                                "target": target,
-                                "state": route.get("State"),
-                                "origin": route.get("Origin")
-                            })
-                        
-                        route_tables.append({
-                            "id": rt["RouteTableId"],
-                            "vpc_id": rt["VpcId"],
-                            "associations": associations,
-                            "routes": routes
-                        })
-            return route_tables
-        except ClientError as e:
-            logger.error(f"Error describing Route Tables: {e}")
-            return []
-
-    def get_vpc_endpoints_detailed(self) -> List[Dict[str, Any]]:
-        if not self.ec2:
-            return []
-        try:
-            paginator = self.ec2.get_paginator("describe-vpc-endpoints")
-            endpoints = []
-            for page in paginator.paginate():
-                for vpce in page.get("VpcEndpoints", []):
-                    if self._is_managed(vpce.get("Tags", [])):
-                        endpoints.append({
-                            "id": vpce["VpcEndpointId"],
-                            "vpc_id": vpce["VpcId"],
-                            "service_name": vpce["ServiceName"],
-                            "type": vpce["VpcEndpointType"],
-                            "private_dns_enabled": vpce.get("PrivateDnsEnabled", False)
-                        })
-            return endpoints
-        except ClientError as e:
-            logger.error(f"Error describing VPC Endpoints: {e}")
-            return []
-
-    def get_s3_buckets(self) -> List[Dict[str, Any]]:
-        """Audits S3 buckets for public access block settings."""
-        if boto3 is None or not self.ec2:  # Safe check for client init
-            return []
-        try:
-            s3 = boto3.client("s3")
-            buckets_response = s3.list_buckets()
-            results = []
-            
-            for bucket in buckets_response.get("Buckets", []):
-                name = bucket["Name"]
-                public_access = False
-                try:
-                    pab = s3.get_public_access_block(Bucket=name)
-                    config = pab.get("PublicAccessBlockConfiguration", {})
-                    if not all([config.get("BlockPublicAcls"), config.get("IgnorePublicAcls"),
-                                config.get("BlockPublicPolicy"), config.get("RestrictPublicBuckets")]):
-                        public_access = True
-                except ClientError as e:
-                    if e.response["Error"]["Code"] == "NoSuchPublicAccessBlockConfiguration":
-                        public_access = True
-                except Exception:
-                    pass
-                
-                results.append({
-                    "name": name,
-                    "public_access": public_access
-                })
-            return results
-        except Exception as e:
-            logger.error(f"Failed to audit S3 buckets: {e}")
-            return []
-
-    def discover_all(self) -> Dict[str, Any]:
+    def get_account(self) -> Dict[str, Any]:
+        identity = self._client("sts").get_caller_identity()
         return {
-            "vpcs": self.get_vpcs(),
-            "transit_gateways": self.get_transit_gateways(),
-            "direct_connect_gateways": self.get_direct_connect_gateways(),
-            "route_tables": self.get_route_tables_detailed(),
-            "vpc_endpoints": self.get_vpc_endpoints_detailed(),
-            "aws_s3_buckets": self.get_s3_buckets()
+            "account_id": identity["Account"],
+            "region": self._client("ec2").meta.region_name,
+            "signed_in_as_root": identity["Arn"].endswith(":root"),
         }
 
+    # --- network ---
+
+    def get_vpcs(self) -> List[Dict[str, Any]]:
+        """Every VPC, tagged or not: an audit that skips untagged ones misses what nobody manages."""
+        logged = {
+            log["ResourceId"] for log in self._pages("ec2", "describe_flow_logs", "FlowLogs")
+            if log.get("FlowLogStatus") == "ACTIVE"
+        }
+        endpoints: Dict[str, List[Dict[str, Any]]] = {}
+        for endpoint in self._pages("ec2", "describe_vpc_endpoints", "VpcEndpoints"):
+            endpoints.setdefault(endpoint["VpcId"], []).append({
+                "Service": endpoint["ServiceName"],
+                "Type": endpoint["VpcEndpointType"],
+                "DnsEnabled": endpoint.get("PrivateDnsEnabled", False),
+            })
+        return [
+            {
+                "id": vpc["VpcId"],
+                "name": self._tags(vpc).get("Name", vpc["VpcId"]),
+                "CidrBlock": vpc["CidrBlock"],
+                "is_default": vpc.get("IsDefault", False),
+                "managed": self._tags(vpc).get("nit-fabric:managed") == "true",
+                "flow_logs_enabled": vpc["VpcId"] in logged,
+                "endpoints": endpoints.get(vpc["VpcId"], []),
+            }
+            for vpc in self._pages("ec2", "describe_vpcs", "Vpcs")
+        ]
+
+    def get_security_groups(self) -> List[Dict[str, Any]]:
+        groups = []
+        for group in self._pages("ec2", "describe_security_groups", "SecurityGroups"):
+            open_ports = []
+            for rule in group.get("IpPermissions", []):
+                sources = [r["CidrIp"] for r in rule.get("IpRanges", [])]
+                sources += [r["CidrIpv6"] for r in rule.get("Ipv6Ranges", [])]
+                if any(source in ANYWHERE for source in sources):
+                    ports = "all" if "FromPort" not in rule else f"{rule['FromPort']}-{rule['ToPort']}"
+                    open_ports.append(ports)
+            groups.append({
+                "id": group["GroupId"], "name": group["GroupName"], "vpc_id": group.get("VpcId"),
+                "open_to_world": open_ports,
+            })
+        return groups
+
+    def get_nat_gateways(self) -> List[Dict[str, Any]]:
+        return [
+            {"name": nat["NatGatewayId"], "vpc_id": nat["VpcId"], "region": self._client("ec2").meta.region_name}
+            for nat in self._pages("ec2", "describe_nat_gateways", "NatGateways") if nat["State"] == "available"
+        ]
+
+    def get_transit_gateways(self) -> List[Dict[str, Any]]:
+        attachments: Dict[str, List[Dict[str, Any]]] = {}
+        for item in self._pages("ec2", "describe_transit_gateway_vpc_attachments", "TransitGatewayVpcAttachments"):
+            attachments.setdefault(item["TransitGatewayId"], []).append({
+                "attachment_id": item["TransitGatewayAttachmentId"],
+                "vpc_id": item["VpcId"],
+                "subnet_ids": item.get("SubnetIds", []),
+            })
+        return [
+            {"id": tgw["TransitGatewayId"], "state": tgw["State"],
+             "attachments": attachments.get(tgw["TransitGatewayId"], [])}
+            for tgw in self._pages("ec2", "describe_transit_gateways", "TransitGateways")
+        ]
+
+    def get_direct_connect_gateways(self) -> List[Dict[str, Any]]:
+        gateways = []
+        for gateway in self._pages(
+            "directconnect", "describe_direct_connect_gateways", "directConnectGateways"
+        ):
+            links = self._pages(
+                "directconnect", "describe_direct_connect_gateway_associations",
+                "directConnectGatewayAssociations", directConnectGatewayId=gateway["directConnectGatewayId"],
+            )
+            gateways.append({
+                "id": gateway["directConnectGatewayId"],
+                "name": gateway.get("directConnectGatewayName"),
+                "associations": [
+                    {"associated_gateway_id": link.get("associatedGateway", {}).get("id"),
+                     "association_state": link.get("associationState")}
+                    for link in links
+                ],
+            })
+        return gateways
+
+    def get_route_tables(self) -> List[Dict[str, Any]]:
+        targets = ("GatewayId", "TransitGatewayId", "VpcPeeringConnectionId", "NatGatewayId", "NetworkInterfaceId")
+        return [
+            {
+                "id": table["RouteTableId"],
+                "vpc_id": table["VpcId"],
+                "associations": [
+                    {"subnet_id": a.get("SubnetId"), "main": a.get("Main", False)}
+                    for a in table.get("Associations", [])
+                ],
+                "routes": [
+                    {
+                        "destination_cidr": r.get("DestinationCidrBlock") or r.get("DestinationIpv6CidrBlock"),
+                        "target": next((r[t] for t in targets if r.get(t)), None),
+                        "state": r.get("State"),
+                    }
+                    for r in table.get("Routes", [])
+                ],
+            }
+            for table in self._pages("ec2", "describe_route_tables", "RouteTables")
+        ]
+
+    # --- data ---
+
+    def get_s3_account_block(self, account_id: str) -> List[Dict[str, Any]]:
+        try:
+            block = self._client("s3control").get_public_access_block(AccountId=account_id)
+            settings = block["PublicAccessBlockConfiguration"]
+        except ClientError as error:
+            if _error_code(error) != "NoSuchPublicAccessBlockConfiguration":
+                raise
+            settings = {}
+        return [{"name": account_id, "enabled": self._blocks_everything(settings)}]
+
+    @staticmethod
+    def _blocks_everything(settings: Dict[str, bool]) -> bool:
+        names = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+        return all(settings.get(name) for name in names)
+
+    def get_s3_buckets(self) -> List[Dict[str, Any]]:
+        s3 = self._client("s3")
+        buckets = []
+        for bucket in s3.list_buckets().get("Buckets", []):
+            name = bucket["Name"]
+            try:
+                settings = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
+            except ClientError as error:
+                if _error_code(error) != "NoSuchPublicAccessBlockConfiguration":
+                    raise
+                settings = {}
+            versioning = s3.get_bucket_versioning(Bucket=name)
+            buckets.append({
+                "name": name,
+                "public_access": not self._blocks_everything(settings),
+                "versioning": versioning.get("Status", "Disabled"),
+                "mfa_delete": versioning.get("MFADelete", "Disabled"),
+            })
+        return buckets
+
+    def get_ebs_volumes(self) -> List[Dict[str, Any]]:
+        return [
+            {"name": volume["VolumeId"], "encrypted": volume["Encrypted"]}
+            for volume in self._pages("ec2", "describe_volumes", "Volumes")
+        ]
+
+    # --- identity ---
+
+    def get_iam_summary(self) -> List[Dict[str, Any]]:
+        summary = self._client("iam").get_account_summary()["SummaryMap"]
+        return [{
+            "name": "account",
+            "root_keys_present": summary["AccountAccessKeysPresent"] > 0,
+            "root_mfa_enabled": summary["AccountMFAEnabled"] > 0,
+        }]
+
+    def get_access_keys(self) -> List[Dict[str, Any]]:
+        """Key IDs are left out on purpose: the user name is enough to act on."""
+        now = datetime.now(timezone.utc)
+        return [
+            {"user": user["UserName"], "active": key["Status"] == "Active", "age_days": (now - key["CreateDate"]).days}
+            for user in self._pages("iam", "list_users", "Users")
+            for key in self._pages("iam", "list_access_keys", "AccessKeyMetadata", UserName=user["UserName"])
+        ]
+
+    def get_external_trust(self, account_id: str) -> List[Dict[str, Any]]:
+        """Roles that something outside this account can assume, and what is wrong with the trust, if anything."""
+        found = []
+        for role in self._pages("iam", "list_roles", "Roles"):
+            for statement in _as_list(role["AssumeRolePolicyDocument"]["Statement"]):
+                if statement["Effect"] != "Allow":
+                    continue
+                principal = statement.get("Principal", {})
+                principals = {"AWS": "*"} if principal == "*" else principal
+                conditions = statement.get("Condition", {})
+                for kind, values in principals.items():
+                    for value in _as_list(values):
+                        trust = self._judge_trust(kind, value, conditions, account_id)
+                        if trust:
+                            found.append({"role": role["RoleName"], "principal": value, **trust})
+        return found
+
+    @staticmethod
+    def _judge_trust(kind: str, value: str, conditions: Dict[str, Any], account_id: str) -> Dict[str, Any] | None:
+        if kind == "Federated":
+            if ":oidc-provider/" not in value:
+                return {"kind": "federated", "problem": None}
+            # Only an exact match pins the workload; StringLike may hide a wildcard
+            exact = conditions.get("StringEquals", {})
+            issuer = value.split(":oidc-provider/", 1)[1]
+            missing = [claim for claim in ("sub", "aud") if f"{issuer}:{claim}" not in exact]
+            problem = f"does not pin {' and '.join(missing)}" if missing else None
+            return {"kind": "oidc", "problem": problem}
+        if kind != "AWS":
+            return None
+        if value == "*":
+            return {"kind": "anyone", "problem": None if conditions else "any AWS account may assume it"}
+        owner = value.split(":")[4] if value.startswith("arn:") else value
+        if owner == account_id or not owner.isdigit():
+            return None
+        pinned = "sts:ExternalId" in json.dumps(conditions)
+        return {"kind": "account", "problem": None if pinned else "other account without an external ID"}
+
+    # --- detection ---
+
+    def get_cloudtrails(self) -> List[Dict[str, Any]]:
+        client = self._client("cloudtrail")
+        return [
+            {"name": trail["Name"], "multi_region": trail.get("IsMultiRegionTrail", False)}
+            for trail in client.describe_trails()["trailList"]
+            if client.get_trail_status(Name=trail["TrailARN"])["IsLogging"]
+        ]
+
+    def get_guardduty_detectors(self) -> List[Dict[str, Any]]:
+        client = self._client("guardduty")
+        return [
+            {"name": detector} for detector in self._pages("guardduty", "list_detectors", "DetectorIds")
+            if client.get_detector(DetectorId=detector)["Status"] == "ENABLED"
+        ]
+
+    def get_config_recorders(self) -> List[Dict[str, Any]]:
+        status = self._client("config").describe_configuration_recorder_status()
+        return [{"name": r["name"]} for r in status["ConfigurationRecordersStatus"] if r["recording"]]
+
+    # --- compute ---
+
+    def get_eks_clusters(self) -> List[Dict[str, Any]]:
+        clusters = []
+        for name in self._pages("eks", "list_clusters", "clusters"):
+            cluster = self._client("eks").describe_cluster(name=name)["cluster"]
+            network = cluster["resourcesVpcConfig"]
+            logging_setup = cluster.get("logging", {}).get("clusterLogging", [])
+            clusters.append({
+                "name": name,
+                "version": cluster["version"],
+                "public_endpoint": network["endpointPublicAccess"],
+                "public_to_world": network["endpointPublicAccess"]
+                and any(cidr in ANYWHERE for cidr in network.get("publicAccessCidrs", ["0.0.0.0/0"])),
+                "secrets_encrypted": any(
+                    "secrets" in item.get("resources", []) for item in cluster.get("encryptionConfig", [])
+                ),
+                "audit_logs": any(item["enabled"] and "audit" in item["types"] for item in logging_setup),
+            })
+        return clusters
+
+    def discover_all(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        unverified: List[Dict[str, str]] = []
+
+        def collect(source: str, query: Callable[[], Any]) -> None:
+            try:
+                result[source] = query()
+            except (ClientError, BotoCoreError, RuntimeError) as error:
+                logger.warning(f"{source} unverified: {error}")
+                unverified.append({"source": source, "reason": str(error)})
+
+        collect("aws_account", self.get_account)
+        if "aws_account" in result:
+            account_id = result["aws_account"]["account_id"]
+            for source, query in (
+                ("vpcs", self.get_vpcs),
+                ("aws_security_groups", self.get_security_groups),
+                ("nat_gateways", self.get_nat_gateways),
+                ("transit_gateways", self.get_transit_gateways),
+                ("direct_connect_gateways", self.get_direct_connect_gateways),
+                ("route_tables", self.get_route_tables),
+                ("aws_s3_account_block", lambda: self.get_s3_account_block(account_id)),
+                ("aws_s3_buckets", self.get_s3_buckets),
+                ("aws_ebs_volumes", self.get_ebs_volumes),
+                ("aws_iam_summary", self.get_iam_summary),
+                ("aws_access_keys", self.get_access_keys),
+                ("aws_external_trust", lambda: self.get_external_trust(account_id)),
+                ("aws_cloudtrails", self.get_cloudtrails),
+                ("aws_guardduty_detectors", self.get_guardduty_detectors),
+                ("aws_config_recorders", self.get_config_recorders),
+                ("aws_eks_clusters", self.get_eks_clusters),
+            ):
+                collect(source, query)
+        result["unverified_sources"] = unverified
+        return result

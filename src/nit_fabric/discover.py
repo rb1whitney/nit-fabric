@@ -39,12 +39,13 @@ class CloudDiscoverer:
             # Run high-res AWS discoverer
             aws_data = self.aws_disc.discover_all()
             
-            # Legacy compatible keys
-            context["aws_s3_buckets"] = aws_data.get("aws_s3_buckets", [])
-            context["vpcs"] = aws_data.get("vpcs", [])
-            context["aws_cidrs"] = [vpc.get("CidrBlock") for vpc in aws_data.get("vpcs", []) if vpc.get("CidrBlock")]
+            aws_unverified = aws_data.pop("unverified_sources", [])
+            context.update(aws_data)
+            if "vpcs" in aws_data:
+                context["aws_cidrs"] = [vpc["CidrBlock"] for vpc in aws_data["vpcs"] if vpc.get("CidrBlock")]
 
             # Run high-res GCP discoverer
+            unverified_sources: List[Dict[str, str]] = []
             project_id = self._run_cli(["gcloud", "config", "get-value", "project"]).strip()
             # Try to get active folder/org parent id dynamically
             parent_id = ""
@@ -57,11 +58,33 @@ class CloudDiscoverer:
                         parent_id = f"{parent.get('type')}s/{parent.get('id')}"
                 except Exception as e:
                     logger.warning(f"Could not resolve project parent hierarchy: {e}")
-            
+                    unverified_sources.append({
+                        "source": "gcp_hierarchical_firewalls",
+                        "reason": f"could not resolve project parent hierarchy: {e}",
+                    })
+
             if project_id:
                 gcp_data = self.gcp_disc.discover_all(project_id, parent_id)
+                gcp_unverified = gcp_data.get("unverified_sources", [])
+                seen = {item.get("source") for item in gcp_unverified}
+                for item in unverified_sources:
+                    if item.get("source") not in seen:
+                        gcp_unverified.append(item)
+                gcp_data["unverified_sources"] = gcp_unverified
+                # Both clouds report NAT gateways; unknown in both is the only way to stay unknown
+                nats = [d["nat_gateways"] for d in (aws_data, gcp_data) if d.get("nat_gateways") is not None]
                 context.update(gcp_data)
-        
+                context["nat_gateways"] = [nat for found in nats for nat in found] if nats else None
+                context["gcp_cidrs"] = [c for s in gcp_data.get("gcp_subnets", []) for c in s.get("cidrs", [])]
+            else:
+                logger.warning("No active gcloud project configured; skipping GCP discovery.")
+                unverified_sources.append({
+                    "source": "gcp",
+                    "reason": "no active gcloud project configured",
+                })
+                context["unverified_sources"] = unverified_sources
+            context["unverified_sources"] = aws_unverified + context["unverified_sources"]
+
         # Injects Sovereignty Audit & Score into context
         audit_results = self.governor.calculate_score(context)
         context.update(audit_results)

@@ -25,8 +25,13 @@ class TestPreFlightChecker(unittest.TestCase):
 
     @patch("subprocess.run")
     def test_check_gcloud_success(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0)
+        mock_run.return_value = MagicMock(returncode=0, stdout="dev@example.com\n")
         self.assertTrue(self.checker.check_gcloud())
+
+    @patch("subprocess.run")
+    def test_check_gcloud_empty_output(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="   \n")
+        self.assertFalse(self.checker.check_gcloud())
 
     @patch("subprocess.run")
     def test_check_gcloud_failure(self, mock_run):

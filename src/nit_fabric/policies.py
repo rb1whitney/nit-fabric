@@ -323,8 +323,21 @@ class ResourceAttributePolicy(Policy):
         expected_value = self.params.get("expected_value")
         
         resources = context.get(resource_type, [])
+        is_cloud_resource = bool(resource_type) and (
+            resource_type.startswith(("gcp_", "aws_")) or resource_type in ("gke_clusters", "vpcs")
+        )
         for res in resources:
-            if res.get(attribute) != expected_value:
+            uncollected = is_cloud_resource and (attribute not in res or res.get(attribute) is None)
+            if uncollected or res.get(attribute) != expected_value:
+                proposal = (
+                    f"Unverified: attribute '{attribute}' was not collected for {res.get('name')} "
+                    f"(expected {expected_value})."
+                    if uncollected
+                    else f"Set {attribute} to {expected_value} for {res.get('name')}."
+                )
+                meta = {"resource": res.get("name"), "attr": attribute, "val": expected_value}
+                if uncollected:
+                    meta["unverified"] = True
                 violations.append(BoundaryViolation(
                     rule=UnifiedSecurityRule(
                         rule_id=f"attr-mismatch-{res.get('name', 'unknown')}",
@@ -333,10 +346,10 @@ class ResourceAttributePolicy(Policy):
                         action="DENY"
                     ),
                     violation_type=self.name,
-                    remediation_proposal=f"Set {attribute} to {expected_value} for {res.get('name')}.",
+                    remediation_proposal=proposal,
                     advice=self.advice,
                     severity=self.severity,
-                    metadata={"resource": res.get("name"), "attr": attribute, "val": expected_value}
+                    metadata=meta
                 ))
         return violations
 
@@ -350,6 +363,8 @@ class ResourceExistencePolicy(Policy):
         for key in resource_type.split("."):
             found = (found or {}).get(key)
         if not found:
+            # None means discovery never collected it, which says nothing about whether it exists
+            uncollected = found is None
             violations.append(BoundaryViolation(
                 rule=UnifiedSecurityRule(
                     rule_id=f"missing-{resource_type}",
@@ -358,9 +373,14 @@ class ResourceExistencePolicy(Policy):
                     action="DENY"
                 ),
                 violation_type=self.name,
-                remediation_proposal=f"Deploy required resource type: {resource_type}.",
+                remediation_proposal=(
+                    f"Unverified: resource type '{resource_type}' was not collected."
+                    if uncollected
+                    else f"Deploy required resource type: {resource_type}."
+                ),
                 advice=self.advice,
-                severity=self.severity
+                severity=self.severity,
+                metadata={"unverified": True} if uncollected else {}
             ))
         return violations
 

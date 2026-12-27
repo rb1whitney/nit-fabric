@@ -113,8 +113,10 @@ class TestK3sScoring(unittest.TestCase):
         self.assert_non_compliant(mesh, "cloud-boot-app-1")
 
     def test_cloud_scoring_is_unchanged(self):
+        # Empty context must never score 100.0 / COMPLIANT without evidence.
         res = SovereigntyGovernor().calculate_score({})
-        self.assertEqual(res["sovereignty_score"], 100.0)
+        self.assertEqual(res["sovereignty_score"], 0.0)
+        self.assertEqual(res["compliance_status"], "UNVERIFIED")
 
     def test_control_plane_and_cni_unhealthy(self):
         mesh = healthy_mesh()

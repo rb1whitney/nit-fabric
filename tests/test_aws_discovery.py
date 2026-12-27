@@ -1,134 +1,227 @@
-import sys
-from unittest.mock import MagicMock
-
-# Mock boto3 and botocore before importing anything else to bypass missing package errors
-boto3_mock = MagicMock()
-sys.modules['boto3'] = boto3_mock
-sys.modules['botocore'] = MagicMock()
-sys.modules['botocore.exceptions'] = MagicMock()
-
-import unittest
-from unittest.mock import patch
 import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
-# Adjust path to import nit_fabric modules
+from botocore.exceptions import ClientError, NoCredentialsError
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from nit_fabric.aws_discoverer import AWSDiscoverer
+from nit_fabric.discover import CloudDiscoverer
+from nit_fabric.policies import ResourceAttributePolicy
+from nit_fabric.sovereignty_governor import SovereigntyGovernor
+
+ACCOUNT = "111122223333"
+OIDC = f"arn:aws:iam::{ACCOUNT}:oidc-provider/issuer.example/id/1"
+FAKE_ENV = {
+    "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x", "AWS_DEFAULT_REGION": "us-east-2",
+    "AWS_EC2_METADATA_DISABLED": "true",
+}
+
+
+def role(name, principal, condition=None):
+    statement = {"Effect": "Allow", "Principal": principal, "Action": "sts:AssumeRole", "Condition": condition or {}}
+    return {"RoleName": name, "AssumeRolePolicyDocument": {"Statement": [statement]}}
+
+
+def healthy():
+    old = datetime.now(timezone.utc) - timedelta(days=10)
+    block = dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True)
+    return {
+        "GetCallerIdentity": {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/audit/me"},
+        "DescribeVpcs": {"Vpcs": [
+            {"VpcId": "vpc-1", "CidrBlock": "10.0.0.0/16", "Tags": [{"Key": "nit-fabric:managed", "Value": "true"}]},
+            {"VpcId": "vpc-2", "CidrBlock": "172.31.0.0/16", "IsDefault": True},
+        ]},
+        "DescribeFlowLogs": {"FlowLogs": [{"ResourceId": "vpc-1", "FlowLogStatus": "ACTIVE"}]},
+        "DescribeVpcEndpoints": {"VpcEndpoints": [
+            {"VpcId": "vpc-1", "ServiceName": "com.amazonaws.us-east-2.s3", "VpcEndpointType": "Gateway"}]},
+        "DescribeSecurityGroups": {"SecurityGroups": [{"GroupId": "sg-1", "GroupName": "nodes", "IpPermissions": [
+            {"FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "203.0.113.7/32"}]}]}]},
+        "DescribeNatGateways": {"NatGateways": [{"NatGatewayId": "nat-1", "VpcId": "vpc-1", "State": "available"}]},
+        "DescribeTransitGateways": {"TransitGateways": [{"TransitGatewayId": "tgw-1", "State": "available"}]},
+        "DescribeTransitGatewayVpcAttachments": {"TransitGatewayVpcAttachments": [
+            {"TransitGatewayId": "tgw-1", "TransitGatewayAttachmentId": "a-1", "VpcId": "vpc-1"}]},
+        "DescribeDirectConnectGateways": {"directConnectGateways": [{"directConnectGatewayId": "dx-1"}]},
+        "DescribeDirectConnectGatewayAssociations": {"directConnectGatewayAssociations": [
+            {"associatedGateway": {"id": "tgw-1"}, "associationState": "associated"}]},
+        "DescribeRouteTables": {"RouteTables": [{"RouteTableId": "rtb-1", "VpcId": "vpc-1", "Routes": [
+            {"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-1", "State": "active"}]}]},
+        "GetPublicAccessBlock": {"PublicAccessBlockConfiguration": block},
+        "ListBuckets": {"Buckets": [{"Name": "logs"}]},
+        "GetBucketVersioning": {"Status": "Enabled"},
+        "DescribeVolumes": {"Volumes": [{"VolumeId": "vol-1", "Encrypted": True}]},
+        "GetAccountSummary": {"SummaryMap": {"AccountAccessKeysPresent": 0, "AccountMFAEnabled": 1}},
+        "ListUsers": {"Users": [{"UserName": "ci"}]},
+        "ListAccessKeys": {"AccessKeyMetadata": [{"Status": "Active", "CreateDate": old, "AccessKeyId": "AKIASECRET"}]},
+        "ListRoles": {"Roles": [role("peer", {"Federated": OIDC}, {"StringEquals": {
+            "issuer.example/id/1:sub": "system:serviceaccount:a:b", "issuer.example/id/1:aud": "sts.amazonaws.com"}})]},
+        "DescribeTrails": {"trailList": [{"Name": "org", "TrailARN": "arn", "IsMultiRegionTrail": True}]},
+        "GetTrailStatus": {"IsLogging": True},
+        "ListDetectors": {"DetectorIds": ["d-1"]},
+        "GetDetector": {"Status": "ENABLED"},
+        "DescribeConfigurationRecorderStatus": {"ConfigurationRecordersStatus": [{"name": "r", "recording": True}]},
+        "ListClusters": {"clusters": ["eks-1"]},
+        "DescribeCluster": {"cluster": {
+            "version": "1.36", "encryptionConfig": [{"resources": ["secrets"]}],
+            "resourcesVpcConfig": {"endpointPublicAccess": True, "publicAccessCidrs": ["203.0.113.7/32"]},
+            "logging": {"clusterLogging": [{"enabled": True, "types": ["audit"]}]}}},
+    }
+
+
+def error(code):
+    return ClientError({"Error": {"Code": code, "Message": code}}, "Operation")
+
+
+def scan(**changes):
+    """Only the network call is replaced: real boto3 clients still reject a wrong operation or parameter."""
+    responses = {**healthy(), **changes}
+
+    def reply(_client, operation, _params):
+        answer = responses[operation]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    with patch.dict(os.environ, FAKE_ENV), patch("botocore.client.BaseClient._make_api_call", reply):
+        return AWSDiscoverer().discover_all()
+
+
+def verdict(**changes):
+    return SovereigntyGovernor().calculate_score(scan(**changes))
+
 
 class TestAWSDiscovery(unittest.TestCase):
-    def setUp(self):
-        self.mock_ec2 = MagicMock()
-        self.mock_dx = MagicMock()
-        
-        def client_side_effect(service_name, *args, **kwargs):
-            if service_name == "ec2":
-                return self.mock_ec2
-            elif service_name == "directconnect":
-                return self.mock_dx
-            return MagicMock()
-            
-        boto3_mock.client.side_effect = client_side_effect
-        boto3_mock.client.return_value = self.mock_ec2 # default fallback
+    def test_healthy_account_is_read_completely_and_compliant(self):
+        found = scan()
+        self.assertEqual(found["unverified_sources"], [])
+        self.assertEqual([k for k, v in found.items() if not v], ["unverified_sources"])
+        result = SovereigntyGovernor().calculate_score(found)
+        self.assertEqual((result["compliance_status"], result["sovereignty_score"]), ("COMPLIANT", 100.0))
 
-    def tearDown(self):
-        pass
+    def test_untagged_vpcs_are_audited_too(self):
+        vpcs = {v["id"]: v for v in scan()["vpcs"]}
+        self.assertEqual((vpcs["vpc-1"]["managed"], vpcs["vpc-2"]["managed"]), (True, False))
+        self.assertEqual((vpcs["vpc-1"]["flow_logs_enabled"], vpcs["vpc-2"]["flow_logs_enabled"]), (True, False))
 
-    def test_tag_based_filtering(self):
-        """Verify only resources with nit-fabric:managed=true tag are processed."""
-        mock_paginator = MagicMock()
-        mock_paginator.paginate.return_value = [{
-            "Vpcs": [
-                {
-                    "VpcId": "vpc-managed",
-                    "CidrBlock": "10.0.0.0/16",
-                    "Tags": [{"Key": "nit-fabric:managed", "Value": "true"}]
-                },
-                {
-                    "VpcId": "vpc-unmanaged",
-                    "CidrBlock": "192.168.0.0/16",
-                    "Tags": [{"Key": "nit-fabric:managed", "Value": "false"}]
-                },
-                {
-                    "VpcId": "vpc-notag",
-                    "CidrBlock": "172.16.0.0/16"
-                }
-            ]
-        }]
-        self.mock_ec2.get_paginator.return_value = mock_paginator
-        
-        discoverer = AWSDiscoverer()
-        vpcs = discoverer.get_vpcs()
-        self.assertEqual(len(vpcs), 1)
-        self.assertEqual(vpcs[0]["VpcId"], "vpc-managed")
+    def test_policies_do_not_judge_vpc_facts_nobody_collected(self):
+        vpc = {"vpcs": scan()["vpcs"][:1]}
+        policy = ResourceAttributePolicy("TGW", "d", params={
+            "resource_type": "vpcs", "attribute": "tgw_attached", "expected_value": True})
+        self.assertTrue(policy.evaluate(vpc)[0].metadata["unverified"])
+        vpc["vpcs"][0]["tgw_attached"] = False
+        self.assertNotIn("unverified", policy.evaluate(vpc)[0].metadata)
 
-    def test_discover_transit_gateways(self):
-        """Verify Transit Gateway attachments and propagations are resolved."""
-        mock_tgw_paginator = MagicMock()
-        mock_tgw_paginator.paginate.return_value = [{
-            "TransitGateways": [
-                {
-                    "TransitGatewayId": "tgw-001",
-                    "State": "available",
-                    "Tags": [{"Key": "nit-fabric:managed", "Value": "true"}]
-                }
-            ]
-        }]
-        
-        mock_attach_paginator = MagicMock()
-        mock_attach_paginator.paginate.return_value = [{
-            "TransitGatewayVpcAttachments": [
-                {
-                    "TransitGatewayAttachmentId": "tgw-attach-001",
-                    "TransitGatewayId": "tgw-001",
-                    "VpcId": "vpc-001",
-                    "SubnetIds": ["subnet-001"]
-                }
-            ]
-        }]
+    def test_gateways_keep_their_links(self):
+        found = scan()
+        self.assertEqual(found["transit_gateways"][0]["attachments"][0]["vpc_id"], "vpc-1")
+        self.assertEqual(found["direct_connect_gateways"][0]["associations"][0]["associated_gateway_id"], "tgw-1")
+        self.assertEqual(found["route_tables"][0]["routes"][0]["target"], "nat-1")
 
-        def paginator_side_effect(service_operation, *args, **kwargs):
-            if service_operation == "describe-transit-gateways":
-                return mock_tgw_paginator
-            elif service_operation == "describe-transit-gateway-vpc-attachments":
-                return mock_attach_paginator
-            return MagicMock()
+    def test_access_key_ids_never_reach_the_report(self):
+        self.assertNotIn("AKIASECRET", str(scan()))
 
-        self.mock_ec2.get_paginator.side_effect = paginator_side_effect
-        
-        discoverer = AWSDiscoverer()
-        tgws = discoverer.get_transit_gateways()
-        self.assertEqual(len(tgws), 1)
-        self.assertEqual(tgws[0]["id"], "tgw-001")
-        self.assertEqual(len(tgws[0]["attachments"]), 1)
-        self.assertEqual(tgws[0]["attachments"][0]["vpc_id"], "vpc-001")
+    def test_refused_query_is_unverified_not_empty(self):
+        for operation, source in (
+            ("DescribeSecurityGroups", "aws_security_groups"), ("ListUsers", "aws_access_keys"),
+            ("ListRoles", "aws_external_trust"), ("DescribeTrails", "aws_cloudtrails"),
+            ("GetPublicAccessBlock", "aws_s3_account_block"), ("ListClusters", "aws_eks_clusters"),
+            ("DescribeVpcs", "vpcs"),
+        ):
+            found = scan(**{operation: error("AccessDenied")})
+            self.assertNotIn(source, found)
+            self.assertIn(source, [u["source"] for u in found["unverified_sources"]])
+            self.assertEqual(SovereigntyGovernor().calculate_score(found)["compliance_status"], "UNVERIFIED", source)
 
-    def test_discover_direct_connect(self):
-        """Verify Direct Connect Gateways and associations are retrieved."""
-        self.mock_dx.confirm_connection.return_value = {} # DX mock
-        self.mock_dx.describe_direct_connect_gateways.return_value = {
-            "directConnectGateways": [
-                {
-                    "directConnectGatewayId": "dxgw-001",
-                    "directConnectGatewayName": "prod-dxgw"
-                }
-            ]
+    def test_no_credentials_is_one_clear_reason(self):
+        found = scan(GetCallerIdentity=NoCredentialsError())
+        self.assertEqual([u["source"] for u in found["unverified_sources"]], ["aws_account"])
+        self.assertEqual(SovereigntyGovernor().calculate_score(found)["compliance_status"], "UNVERIFIED")
+
+    def test_each_weakness_is_non_compliant_and_named(self):
+        ancient = datetime.now(timezone.utc) - timedelta(days=91)
+        cluster = healthy()["DescribeCluster"]["cluster"]
+        open_api = {**cluster, "resourcesVpcConfig": {"endpointPublicAccess": True, "publicAccessCidrs": ["0.0.0.0/0"]}}
+        world = [{"FromPort": 22, "ToPort": 22, "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}]
+        cases = {
+            "nodes": {"DescribeSecurityGroups": {"SecurityGroups": [
+                {"GroupId": "sg-1", "GroupName": "nodes", "IpPermissions": world}]}},
+            "S3": {"GetPublicAccessBlock": error("NoSuchPublicAccessBlockConfiguration")},
+            "older than 90 days": {"ListAccessKeys": {"AccessKeyMetadata": [
+                {"Status": "Active", "CreateDate": ancient}]}},
+            "signed in as root": {"GetCallerIdentity": {"Account": ACCOUNT, "Arn": f"arn:aws:iam::{ACCOUNT}:root"}},
+            "root": {"GetAccountSummary": {"SummaryMap": {"AccountAccessKeysPresent": 1, "AccountMFAEnabled": 1}}},
+            "MFA": {"GetAccountSummary": {"SummaryMap": {"AccountAccessKeysPresent": 0, "AccountMFAEnabled": 0}}},
+            "CloudTrail": {"GetTrailStatus": {"IsLogging": False}},
+            "GuardDuty": {"GetDetector": {"Status": "DISABLED"}},
+            "whole internet": {"DescribeCluster": {"cluster": open_api}},
+            "Secrets": {"DescribeCluster": {"cluster": {**cluster, "encryptionConfig": []}}},
         }
-        self.mock_dx.describe_direct_connect_gateway_associations.return_value = {
-            "directConnectGatewayAssociations": [
-                {
-                    "directConnectGatewayId": "dxgw-001",
-                    "associatedGatewayId": "tgw-001",
-                    "associationState": "associated"
-                }
-            ]
-        }
-        
-        discoverer = AWSDiscoverer()
-        dxgws = discoverer.get_direct_connect_gateways()
-        self.assertEqual(len(dxgws), 1)
-        self.assertEqual(dxgws[0]["id"], "dxgw-001")
-        self.assertEqual(dxgws[0]["associations"][0]["associated_gateway_id"], "tgw-001")
+        for text, change in cases.items():
+            result = verdict(**change)
+            self.assertEqual(result["compliance_status"], "NON_COMPLIANT", text)
+            self.assertTrue(any(text in tip for tip in result["remediation_tips"]), (text, result["remediation_tips"]))
+
+    def test_disabled_key_does_not_count_against_the_account(self):
+        ancient = datetime.now(timezone.utc) - timedelta(days=4000)
+        keys = {"AccessKeyMetadata": [{"Status": "Inactive", "CreateDate": ancient}]}
+        self.assertEqual(verdict(ListAccessKeys=keys)["compliance_status"], "COMPLIANT")
+
+    def test_trust_from_outside_must_pin_who_gets_in(self):
+        sub, aud = "issuer.example/id/1:sub", "issuer.example/id/1:aud"
+        other = "arn:aws:iam::999988887777:root"
+        cases = [
+            (role("r", {"Federated": OIDC}, {"StringEquals": {aud: "a"}}), "does not pin sub"),
+            (role("r", {"Federated": OIDC}, {"StringEquals": {sub: "s"}}), "does not pin aud"),
+            (role("r", {"Federated": OIDC}, {"StringLike": {sub: "*"}, "StringEquals": {aud: "a"}}),
+             "does not pin sub"),
+            (role("r", "*"), "any AWS account"),
+            (role("r", {"AWS": other}), "without an external ID"),
+            (role("r", {"AWS": other}, {"StringEquals": {"sts:ExternalId": "e"}}), None),
+            (role("r", {"Federated": OIDC}, {"StringEquals": {sub: "s", aud: "a"}}), None),
+        ]
+        for subject, problem in cases:
+            result = verdict(ListRoles={"Roles": [subject]})
+            if problem:
+                self.assertEqual(result["compliance_status"], "NON_COMPLIANT", problem)
+                self.assertIn(problem, " ".join(result["remediation_tips"]))
+            else:
+                self.assertEqual(result["compliance_status"], "COMPLIANT")
+        inside = [role("r", {"Service": "ec2.amazonaws.com"}), role("r", {"AWS": f"arn:aws:iam::{ACCOUNT}:root"})]
+        self.assertEqual(scan(ListRoles={"Roles": inside})["aws_external_trust"], [])
+
+
+class TestBothClouds(unittest.TestCase):
+    def combined(self, aws, gcp):
+        discoverer = CloudDiscoverer(mode="cli")
+        with patch.object(discoverer.aws_disc, "discover_all", return_value=aws), \
+                patch.object(discoverer.gcp_disc, "discover_all", return_value=gcp), \
+                patch.object(discoverer, "_run_cli", side_effect=lambda cmd: "p" if "get-value" in cmd else "{}"):
+            return discoverer.discover_all()
+
+    def gcp(self, **changes):
+        return {"gcp_firewall_rules": [], "gcp_iam_policies": [], "gcp_instances": [], "gke_clusters": [],
+                "gcp_subnets": [{"name": "s", "region": "us-central1", "cidrs": ["10.0.8.0/24"]}],
+                "nat_gateways": [{"name": "gcp-nat"}], "unverified_sources": [], **changes}
+
+    def test_neither_cloud_hides_the_other(self):
+        aws = scan(DescribeTrails=error("AccessDenied"))
+        result = self.combined(aws, self.gcp(unverified_sources=[{"source": "gcp_vpc_sc", "reason": "r"}]))
+        self.assertEqual({n["name"] for n in result["nat_gateways"]}, {"nat-1", "gcp-nat"})
+        self.assertEqual({u["source"] for u in result["unverified_sources"]}, {"aws_cloudtrails", "gcp_vpc_sc"})
+        self.assertEqual(result["compliance_status"], "UNVERIFIED")
+
+    def test_address_ranges_of_both_clouds_can_be_compared(self):
+        result = self.combined(scan(), self.gcp())
+        self.assertEqual(result["aws_cidrs"], ["10.0.0.0/16", "172.31.0.0/16"])
+        self.assertEqual(result["gcp_cidrs"], ["10.0.8.0/24"])
+
+    def test_unknown_nat_stays_unknown(self):
+        aws = {k: v for k, v in scan().items() if k != "nat_gateways"}
+        self.assertIsNone(self.combined(aws, self.gcp(nat_gateways=None))["nat_gateways"])
+
 
 if __name__ == "__main__":
     unittest.main()
