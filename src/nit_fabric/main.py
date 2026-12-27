@@ -19,7 +19,7 @@ def main():
 
     # Scan command
     scan_parser = subparsers.add_parser("scan", help="Execute security and connectivity scan")
-    scan_parser.add_argument("--mode", choices=["mock", "cli", "terraform"], default="mock", help="Discovery mode")
+    scan_parser.add_argument("--mode", choices=["mock", "cli", "terraform", "k3s"], default="mock", help="Discovery mode")
     scan_parser.add_argument("--verbose", action="store_true", help="Show raw CLI commands during discovery")
 
     # Visualize command

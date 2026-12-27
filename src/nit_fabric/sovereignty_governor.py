@@ -10,6 +10,9 @@ class SovereigntyGovernor:
 
     def calculate_score(self, context: Dict[str, Any]) -> Dict[str, Any]:
         """Calculates a sovereignty score from 0 to 100 with detailed weights."""
+        if context.get("mode") == "k3s":
+            return self._score_k8s_mesh(context.get("k8s_mesh") or {})
+
         network_score = 100.0
         identity_score = 100.0
         data_score = 100.0
@@ -67,3 +70,116 @@ class SovereigntyGovernor:
             "compliance_status": "COMPLIANT" if final_score >= 80 else "NON_COMPLIANT",
             "remediation_tips": tips
         }
+
+    def _score_k8s_mesh(self, mesh: Dict[str, Any]) -> Dict[str, Any]:
+        """Scores a k3s mesh. Every control is mandatory: one failure is NON_COMPLIANT."""
+        pods = [
+            p for p in mesh.get("pods", [])
+            if not p.get("metadata", {}).get("deletionTimestamp")
+            and p.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+            # smoke-test probes are deliberately uninjected or never Ready
+            and "verify-deployment/probe" not in p.get("metadata", {}).get("labels", {})
+        ]
+        if not pods:
+            return self._k8s_result(0.0, 0.0, 0.0, ["Mesh: no workload pods found; an empty mesh is non-compliant."])
+
+        mtls = self._check_mtls(mesh)
+        authz = self._check_authorization(mesh)
+        network = self._check_network_policies(mesh)
+        sidecars = self._check_sidecars(pods)
+
+        return self._k8s_result(
+            0.0 if network else 100.0,
+            0.0 if authz else 100.0,
+            0.0 if (mtls or sidecars) else 100.0,
+            mtls + authz + network + sidecars,
+        )
+
+    def _k8s_result(self, network: float, identity: float, transport: float, tips: List[str]) -> Dict[str, Any]:
+        score = (network * 0.30) + (identity * 0.30) + (transport * 0.40)
+        return {
+            "sovereignty_score": round(score, 1),
+            "dimensions": {
+                "network_isolation": network,
+                "identity_isolation": identity,
+                "transport_security": transport
+            },
+            "compliance_status": "NON_COMPLIANT" if tips else "COMPLIANT",
+            "remediation_tips": tips
+        }
+
+    @staticmethod
+    def _ref(kind: str, obj: Dict[str, Any]) -> str:
+        meta = obj.get("metadata", {})
+        return f"{kind} {meta.get('namespace')}/{meta.get('name')}"
+
+    def _check_mtls(self, mesh: Dict[str, Any]) -> List[str]:
+        tips = []
+        local = mesh.get("peer_authentications", [])
+        everywhere = local + mesh.get("mesh_peer_authentications", [])
+        # A selector-less STRICT policy is what turns mTLS on for every workload
+        baseline = any(
+            not p.get("spec", {}).get("selector")
+            and p.get("spec", {}).get("mtls", {}).get("mode") == "STRICT"
+            for p in everywhere
+        )
+        if not baseline:
+            tips.append("mTLS: no namespace-wide or mesh-wide STRICT PeerAuthentication.")
+
+        for policy in everywhere:
+            spec = policy.get("spec", {})
+            mode = spec.get("mtls", {}).get("mode")
+            # An unset mode inherits from the parent, which the baseline check covers
+            if mode not in (None, "UNSET", "STRICT"):
+                tips.append(f"mTLS: {self._ref('PeerAuthentication', policy)} sets mode {mode}.")
+            for port, setting in (spec.get("portLevelMtls") or {}).items():
+                port_mode = setting.get("mode")
+                if port_mode not in (None, "UNSET", "STRICT"):
+                    tips.append(
+                        f"mTLS: {self._ref('PeerAuthentication', policy)} sets mode {port_mode} on port {port}."
+                    )
+        return tips
+
+    def _check_authorization(self, mesh: Dict[str, Any]) -> List[str]:
+        tips = []
+        local = mesh.get("authorization_policies", [])
+        everywhere = local + mesh.get("mesh_authorization_policies", [])
+
+        # Istio default-deny is an ALLOW policy with no selector and no rules
+        default_deny = any(
+            not p.get("spec", {}).get("selector")
+            and not p.get("spec", {}).get("targetRef")
+            and not p.get("spec", {}).get("targetRefs")
+            and p.get("spec", {}).get("action", "ALLOW") == "ALLOW"
+            and not p.get("spec", {}).get("rules")
+            for p in everywhere
+        )
+        if not default_deny:
+            tips.append("Authorization: no default-deny AuthorizationPolicy.")
+
+        for policy in everywhere:
+            spec = policy.get("spec", {})
+            if spec.get("action", "ALLOW") != "ALLOW":
+                continue
+            if any(not rule for rule in spec.get("rules") or []):
+                tips.append(f"Authorization: {self._ref('AuthorizationPolicy', policy)} allows all requests.")
+        return tips
+
+    def _check_network_policies(self, mesh: Dict[str, Any]) -> List[str]:
+        for policy in mesh.get("network_policies", []):
+            spec = policy.get("spec", {})
+            if (not spec.get("podSelector")
+                    and "Ingress" in spec.get("policyTypes", [])
+                    and not spec.get("ingress")):
+                return []
+        return ["Network: no default-deny ingress NetworkPolicy."]
+
+    def _check_sidecars(self, pods: List[Dict[str, Any]]) -> List[str]:
+        tips = []
+        for pod in pods:
+            status = pod.get("status", {})
+            # Native sidecars report under initContainerStatuses
+            statuses = status.get("containerStatuses", []) + status.get("initContainerStatuses", [])
+            if not any(c.get("name") == "istio-proxy" and c.get("ready") is True for c in statuses):
+                tips.append(f"Sidecar: {self._ref('Pod', pod)} has no ready istio-proxy.")
+        return tips

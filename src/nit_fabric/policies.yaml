@@ -107,18 +107,21 @@ policies:
     description: "CloudTrail is not enabled in the region."
     severity: CRITICAL
     class: ResourceExistencePolicy
+    scope: cloud
     params: { resource_type: "aws_cloudtrails" }
 
   - name: AWS_GUARDDUTY_ENABLED
     description: "GuardDuty is not enabled in the account."
     severity: HIGH
     class: ResourceExistencePolicy
+    scope: cloud
     params: { resource_type: "aws_guardduty_detectors" }
 
   - name: AWS_CONFIG_ENABLED
     description: "AWS Config is not enabled."
     severity: MEDIUM
     class: ResourceExistencePolicy
+    scope: cloud
     params: { resource_type: "aws_config_recorders" }
 
   - name: AWS_S3_MFA_DELETE
@@ -174,6 +177,7 @@ policies:
     description: "No centralized logging sink found."
     severity: HIGH
     class: ResourceExistencePolicy
+    scope: cloud
     params: { resource_type: "gcp_logging_sinks" }
 
   - name: GCP_GKE_DASHBOARD_DISABLED
@@ -241,12 +245,14 @@ policies:
     description: "VPC missing a network firewall appliance."
     severity: HIGH
     class: ResourceExistencePolicy
+    scope: cloud
     params: { resource_type: "network_firewalls" }
 
   - name: NAT_GATEWAY_PRESENCE
     description: "Private subnet missing a NAT Gateway for egress."
     severity: MEDIUM
     class: ResourceExistencePolicy
+    scope: cloud
     params: { resource_type: "nat_gateways" }
 
   - name: ROGUE_DNS_DETECTION
@@ -254,3 +260,53 @@ policies:
     severity: HIGH
     class: ResourceAttributePolicy
     params: { resource_type: "vpcs", attribute: "dns_resolver", expected_value: "AmazonProvidedDNS" }
+
+  # k3s service mesh policies
+  - name: K8S_MESH_WORKLOADS_PRESENCE
+    description: "No workload pods found in the mesh namespace."
+    severity: CRITICAL
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.pods" }
+
+  - name: K8S_PEER_AUTHENTICATION_PRESENCE
+    description: "Mesh namespace has no PeerAuthentication."
+    severity: CRITICAL
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.peer_authentications" }
+
+  - name: K8S_AUTHORIZATION_POLICY_PRESENCE
+    description: "Mesh namespace has no AuthorizationPolicy."
+    severity: CRITICAL
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.authorization_policies" }
+
+  - name: K8S_NETWORK_POLICY_PRESENCE
+    description: "Mesh namespace has no NetworkPolicy."
+    severity: HIGH
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.network_policies" }
+
+  - name: K8S_SERVICE_PRESENCE
+    description: "Mesh namespace has no Service."
+    severity: HIGH
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.services" }
+
+  - name: K8S_GATEWAY_PRESENCE
+    description: "Mesh namespace has no Istio Gateway."
+    severity: MEDIUM
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.gateways" }
+
+  - name: K8S_VIRTUAL_SERVICE_PRESENCE
+    description: "Mesh namespace has no VirtualService."
+    severity: MEDIUM
+    class: ResourceExistencePolicy
+    scope: k3s
+    params: { resource_type: "k8s_mesh.virtual_services" }

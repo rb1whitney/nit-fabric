@@ -8,6 +8,7 @@ from typing import Dict, Any, List
 
 from nit_fabric.aws_discoverer import AWSDiscoverer
 from nit_fabric.gcp_discoverer import GCPDiscoverer
+from nit_fabric.k8s_discoverer import K8sDiscoverer
 from nit_fabric.sovereignty_governor import SovereigntyGovernor
 
 # --- SRE Configuration: Professional Logging ---
@@ -30,6 +31,9 @@ class CloudDiscoverer:
         if self.mode == "mock":
             logger.info("Running in MOCK mode. Returning synthetic truth-report.")
             context = self._get_mock_data()
+        elif self.mode == "k3s":
+            logger.info("Initiating K3S discovery sequence...")
+            context = {"mode": "k3s", "k8s_mesh": K8sDiscoverer().discover_all()}
         else:
             logger.info(f"Initiating {self.mode.upper()} discovery sequence...")
             # Run high-res AWS discoverer
@@ -115,7 +119,7 @@ class CloudDiscoverer:
 
 def main():
     parser = argparse.ArgumentParser(description="nit-fabric High-Resolution Discoverer")
-    parser.add_argument("--mode", choices=["mock", "cli", "terraform"], default="mock", help="Discovery mode")
+    parser.add_argument("--mode", choices=["mock", "cli", "terraform", "k3s"], default="mock", help="Discovery mode")
     
     # Default to projects/nit-fabric/out/context.json
     default_output = Path(__file__).parent.parent.parent / "out" / "context.json"
@@ -130,7 +134,19 @@ def main():
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
     discoverer = CloudDiscoverer(mode=args.mode)
-    truth_report = discoverer.discover_all()
+    try:
+        truth_report = discoverer.discover_all()
+    except RuntimeError as e:
+        logger.error(f"Discovery failed: {e}")
+        # A report from an earlier run must not pass for this one
+        Path(args.output).unlink(missing_ok=True)
+        sys.exit(1)
+
+    logger.info(
+        f"Compliance: {truth_report['compliance_status']} (score {truth_report['sovereignty_score']})"
+    )
+    for tip in truth_report["remediation_tips"]:
+        logger.warning(tip)
 
     with open(args.output, "w") as f:
         json.dump(truth_report, f, indent=2)

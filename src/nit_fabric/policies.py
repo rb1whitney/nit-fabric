@@ -9,7 +9,10 @@ logger = logging.getLogger("nit-fabric.policies")
 
 class Policy:
     """Base class for all deterministic policies."""
-    def __init__(self, name: str, description: str, severity: str = "CRITICAL", params: Dict[str, Any] = None):
+    def __init__(self, name: str, description: str, severity: str = "CRITICAL", params: Dict[str, Any] = None,
+                 scope: Optional[str] = None):
+        # None applies in every mode; "cloud" and "k3s" restrict the policy to that environment
+        self.scope = scope
         self.name = name
         self.description = description
         self.severity = severity
@@ -342,7 +345,11 @@ class ResourceExistencePolicy(Policy):
     def evaluate(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
         violations = []
         resource_type = self.params.get("resource_type")
-        if not context.get(resource_type):
+        # A dotted resource_type reaches into nested context, e.g. k8s_mesh.pods
+        found = context
+        for key in resource_type.split("."):
+            found = (found or {}).get(key)
+        if not found:
             violations.append(BoundaryViolation(
                 rule=UnifiedSecurityRule(
                     rule_id=f"missing-{resource_type}",
@@ -388,7 +395,8 @@ class PolicyLoader:
                     name=p_cfg["name"],
                     description=p_cfg["description"],
                     severity=p_cfg["severity"],
-                    params=p_cfg.get("params", {})
+                    params=p_cfg.get("params", {}),
+                    scope=p_cfg.get("scope")
                 ))
         return policies
 
@@ -401,6 +409,12 @@ class PolicyEngine:
 
     def run_all(self, context: Dict[str, Any]) -> List[BoundaryViolation]:
         all_violations = []
+        is_k3s = context.get("mode") == "k3s"
+        excluded_scope = "cloud" if is_k3s else "k3s"
         for policy in self.policies:
+            if policy.scope == excluded_scope:
+                continue
+            if is_k3s and isinstance(policy, InspectionVPCPolicy):
+                continue
             all_violations.extend(policy.evaluate(context))
         return all_violations
