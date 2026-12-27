@@ -44,6 +44,6 @@ jobs:
       - uses: actions/checkout@v3
       - name: Python Logic Audit
         run: |
-          pip install pytest pylint pydantic
+          pip install pytest pylint pydantic boto3 pyyaml
           pytest tests/
           pylint --errors-only --disable=import-error .agent/skills/
