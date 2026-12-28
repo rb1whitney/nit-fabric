@@ -255,17 +255,48 @@ class TestEveryRegion(unittest.TestCase):
             changes.update(self.other_region(operation, answer))
         self.assertEqual(verdict(**changes)["compliance_status"], "COMPLIANT")
 
-    def test_a_region_that_cannot_be_read_is_unverified(self):
-        def denied(region, _):
-            if region == "eu-west-1":
-                raise error("AccessDenied")
-            return healthy()["DescribeSecurityGroups"]
+    def blocked(self, **home):
+        """An organization policy refuses every regional call outside the home region."""
+        def reply(operation):
+            def answer(region, _):
+                if region != "us-east-2":
+                    raise error("AccessDenied")
+                return home.get(operation, healthy()[operation])
+            return answer
 
-        found = scan(DescribeRegions=TWO_REGIONS, DescribeSecurityGroups=denied)
-        self.assertNotIn("aws_security_groups", found)
+        return {"DescribeRegions": TWO_REGIONS, **{operation: reply(operation) for operation in (
+            "DescribeVpcs", "DescribeSecurityGroups", "DescribeNatGateways", "DescribeTransitGateways",
+            "DescribeRouteTables", "DescribeVolumes", "ListDetectors", "DescribeConfigurationRecorderStatus",
+            "ListClusters", "ListFunctions")}}
+
+    def test_a_region_that_cannot_be_read_is_unverified(self):
+        found = scan(**self.blocked())
         self.assertIn("eu-west-1", found["unverified_sources"][0]["reason"])
-        self.assertEqual(SovereigntyGovernor().calculate_score(found)["compliance_status"], "UNVERIFIED")
+        result = SovereigntyGovernor().calculate_score(found)
+        self.assertEqual(result["compliance_status"], "UNVERIFIED")
+        self.assertNotIn("GuardDuty is off", " ".join(result["remediation_tips"]))
         self.assertEqual(verdict(DescribeRegions=error("AccessDenied"))["compliance_status"], "UNVERIFIED")
+
+    def test_one_unread_source_is_enough_to_be_unverified(self):
+        for operation in ("DescribeVpcs", "DescribeSecurityGroups", "ListDetectors", "ListClusters", "DescribeVolumes"):
+            changes = {"DescribeRegions": TWO_REGIONS, operation: self.blocked()[operation]}
+            self.assertEqual(verdict(**changes)["compliance_status"], "UNVERIFIED", operation)
+
+    def test_a_blocked_region_does_not_hide_problems_in_the_others(self):
+        for operation, answer, text in (
+            ("DescribeSecurityGroups", {"SecurityGroups": [{"GroupId": "sg-9", "GroupName": "old", "IpPermissions": [
+                {"FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]}]}, "sg-9"),
+            ("DescribeVolumes", {"Volumes": [{"VolumeId": "vol-9", "Encrypted": False}]}, "vol-9"),
+            ("ListDetectors", {"DetectorIds": []}, "GuardDuty is off in us-east-2."),
+        ):
+            result = verdict(**self.blocked(**{operation: answer}))
+            self.assertEqual(result["compliance_status"], "NON_COMPLIANT", operation)
+            self.assertIn(text, " ".join(result["remediation_tips"]))
+            self.assertIn("eu-west-1", str(result["unverified_sources"]))
+
+    def test_nothing_found_in_a_partial_scan_is_not_reported_as_none(self):
+        found = scan(**self.blocked(DescribeConfigurationRecorderStatus={"ConfigurationRecordersStatus": []}))
+        self.assertNotIn("aws_config_recorders", found)
 
 
 class TestMoreFalsePasses(unittest.TestCase):

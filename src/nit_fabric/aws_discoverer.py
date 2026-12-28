@@ -1,7 +1,7 @@
 """Read-only discovery of one AWS account in every region it has turned on.
 
-A source that could not be read is left out of the result and listed under `unverified_sources`.
-An empty list therefore always means "asked, and there are none"."""
+A source that could not be read is listed under `unverified_sources`. What other regions returned is kept, so a
+blocked region cannot hide their problems. An empty list always means "asked everywhere, and there are none"."""
 
 import logging
 from collections.abc import Callable
@@ -411,12 +411,13 @@ class AWSDiscoverer:
                 errors = [failed[source] for _, failed in scans if source in failed]
                 if errors:
                     refuse(source, "; ".join(errors))
-                else:
-                    result[source] = [item for found, _ in scans for item in found[source]]
+                items = [item for found, _ in scans for item in found.get(source, [])]
+                if items or not errors:
+                    result[source] = items
             if "aws_regions" in result:
                 result["aws_regions"] = [
-                    {"name": region, "in_use": region == home or self._in_use(found)}
-                    for region, (found, _) in zip(regions, scans, strict=True)
+                    {"name": region, "in_use": region == home or self._in_use(found), "unread": sorted(failed)}
+                    for region, (found, failed) in zip(regions, scans, strict=True)
                 ]
         result["unverified_sources"] = unverified
         return result

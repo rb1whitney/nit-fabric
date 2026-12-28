@@ -208,7 +208,9 @@ class SovereigntyGovernor:
 
         aws_failed = bool(public_buckets)
         if "aws_account" in context:
-            if any(key not in context for key in MANDATORY_AWS_KEYS):
+            # Present is not enough: a source may hold only the regions that could be read
+            refused = {item.get("source") for item in unverified_sources}
+            if any(key not in context or key in refused for key in MANDATORY_AWS_KEYS):
                 posture_unverified = True
             for dimension, penalty, tip in self._check_aws(context):
                 aws_failed = True
@@ -290,12 +292,13 @@ class SovereigntyGovernor:
             found.append(("identity", 20, "No CloudTrail is logging, so nobody can see who did what."))
         elif "aws_cloudtrails" in context and not any(t["multi_region"] for t in context["aws_cloudtrails"]):
             found.append(("identity", 20, "No CloudTrail covers every region; make one multi-region."))
-        if "aws_guardduty_detectors" in context:
-            covered = {detector.get("region") for detector in context["aws_guardduty_detectors"]}
-            used = [region["name"] for region in context.get("aws_regions", []) if region["in_use"]]
-            missing = [region for region in used if region not in covered]
-            if missing:
-                found.append(("identity", 10, f"GuardDuty is off in {', '.join(missing)}."))
+        covered = {detector.get("region") for detector in context.get("aws_guardduty_detectors", [])}
+        missing = [
+            region["name"] for region in context.get("aws_regions", [])
+            if region["in_use"] and region["name"] not in covered and "aws_guardduty_detectors" not in region["unread"]
+        ]
+        if missing:
+            found.append(("identity", 10, f"GuardDuty is off in {', '.join(missing)}."))
         silent = [vpc["id"] for vpc in context.get("vpcs", [])
                   if vpc.get("flow_logs_enabled") is False and not vpc.get("is_default")]
         if silent:

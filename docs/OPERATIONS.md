@@ -49,7 +49,8 @@ The scan reads every AWS region the account has turned on, and ends with a verdi
 | `NON_COMPLIANT` | 2 | at least one serious problem; see the tips |
 | `UNVERIFIED` | 2 | something that matters could not be read, usually a missing permission |
 
-A region blocked by an organization policy counts as unread. `--mode k3s` reads one namespace, `cloud-boot-app` unless
+A region blocked by an organization policy counts as unread, so the verdict is at best `UNVERIFIED`. Problems in the
+regions that could be read are still reported. `--mode k3s` reads one namespace, `cloud-boot-app` unless
 `--namespace` names another, so its verdict covers only that one.
 
 ### 2.2 Step 2: Evaluate Compliance & Policies
