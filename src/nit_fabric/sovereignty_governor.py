@@ -1,6 +1,8 @@
 import logging
 from typing import Any
 
+from nit_fabric.addresses import covers_internet
+
 logger = logging.getLogger("nit-fabric.sovereignty")
 
 MANDATORY_GCP_KEYS = (
@@ -11,6 +13,7 @@ MANDATORY_GCP_KEYS = (
     "gcp_subnets",
 )
 MANDATORY_AWS_KEYS = (
+    "aws_regions",
     "vpcs",
     "aws_security_groups",
     "aws_s3_account_block",
@@ -23,10 +26,13 @@ MANDATORY_AWS_KEYS = (
     "aws_eks_clusters",
 )
 MAX_KEY_AGE_DAYS = 90
-# Recorded as unverified when a whole cloud could not be scanned
-CLOUD_SOURCES = ("aws_account", "gcp")
+# Being refused one of these leaves a security question open, so the result cannot be COMPLIANT
+SECURITY_SOURCES = (
+    "aws_account", "gcp",  # a whole cloud
+    "aws_ebs_volumes", "gcp_binauthz_policy", "gcp_hierarchical_firewalls", "gcp_resource_locations",
+    "gcp_scc_findings", "gcp_vpc_sc",
+)
 EVERYONE = {"allUsers", "allAuthenticatedUsers"}
-ANY_ADDRESS = {"0.0.0.0/0", "::/0"}
 # bin/verify_deployment.py in managed-cloud-infra creates these on purpose without a working sidecar
 PROBE_PODS = ("verify-probe-plaintext", "verify-probe-meshed")
 AWS_EVIDENCE_KEYS = ("aws_s3_buckets", "vpcs", "aws_cidrs")
@@ -40,7 +46,9 @@ class SovereigntyGovernor:
     def calculate_score(self, context: dict[str, Any]) -> dict[str, Any]:
         """Calculates a sovereignty score from 0 to 100 with detailed weights."""
         if context.get("mode") == "k3s":
-            return self._score_k8s_mesh(context.get("k8s_mesh") or {})
+            mesh = context.get("k8s_mesh") or {}
+            # Other namespaces are not read, so the result must not sound like the whole cluster
+            return {**self._score_k8s_mesh(mesh), "scope": f"namespace {mesh.get('namespace', 'unknown')} only"}
 
         unverified_sources = list(context.get("unverified_sources") or [])
         has_aws = any(k in context and isinstance(context.get(k), list) for k in AWS_EVIDENCE_KEYS)
@@ -91,7 +99,7 @@ class SovereigntyGovernor:
         tips = []
         posture_unverified = False
         for item in unverified_sources:
-            if item.get("source") in CLOUD_SOURCES:
+            if item.get("source") in SECURITY_SOURCES and not item.get("not_applicable"):
                 posture_unverified = True
                 tips.append(f"Evidence: {item['source']} was not scanned: {item.get('reason', 'unknown reason')}.")
 
@@ -115,7 +123,7 @@ class SovereigntyGovernor:
             and str(r.get("direction", "INGRESS")).upper() == "INGRESS"
             and str(r.get("action", "allow")).lower() != "deny"
             and not r.get("denied")
-            and ANY_ADDRESS & set(r.get("source_ranges", []))
+            and any(covers_internet(source) for source in r.get("source_ranges", []))
         ]
         if open_ingress:
             network_score = max(0.0, network_score - 40)
@@ -192,6 +200,12 @@ class SovereigntyGovernor:
             identity_score = max(0.0, identity_score - 50)
             tips.append(f"Identity: Remove allUsers/allAuthenticatedUsers from project roles: {', '.join(public_roles)}.")
 
+        serious = [f for f in context.get("gcp_scc_findings") or [] if f.get("severity") in ("CRITICAL", "HIGH")]
+        if serious:
+            identity_score = max(0.0, identity_score - 30)
+            names = sorted({f"{f['category']} ({f['severity']})" for f in serious})
+            tips.append(f"Security Command Center: resolve {len(serious)} open finding(s): {', '.join(names)}.")
+
         aws_failed = bool(public_buckets)
         if "aws_account" in context:
             if any(key not in context for key in MANDATORY_AWS_KEYS):
@@ -222,7 +236,7 @@ class SovereigntyGovernor:
             for t in tips
         )
         # One of these is serious enough to fail on its own, whatever the weighted score says
-        gcp_failed = bool(open_ingress or broad or public_roles)
+        gcp_failed = bool(open_ingress or broad or public_roles or serious)
         if final_score < 80 or gke_posture_failed or aws_failed or gcp_failed:
             status = "NON_COMPLIANT"
         elif posture_unverified:
@@ -274,8 +288,21 @@ class SovereigntyGovernor:
                 found.append(("identity", 50, f"Role {trust['role']} trusts {trust['principal']}: {trust['problem']}."))
         if context.get("aws_cloudtrails") == []:
             found.append(("identity", 20, "No CloudTrail is logging, so nobody can see who did what."))
-        if context.get("aws_guardduty_detectors") == []:
-            found.append(("identity", 10, "GuardDuty is off in this region."))
+        elif "aws_cloudtrails" in context and not any(t["multi_region"] for t in context["aws_cloudtrails"]):
+            found.append(("identity", 20, "No CloudTrail covers every region; make one multi-region."))
+        if "aws_guardduty_detectors" in context:
+            covered = {detector.get("region") for detector in context["aws_guardduty_detectors"]}
+            used = [region["name"] for region in context.get("aws_regions", []) if region["in_use"]]
+            missing = [region for region in used if region not in covered]
+            if missing:
+                found.append(("identity", 10, f"GuardDuty is off in {', '.join(missing)}."))
+        silent = [vpc["id"] for vpc in context.get("vpcs", [])
+                  if vpc.get("flow_logs_enabled") is False and not vpc.get("is_default")]
+        if silent:
+            found.append(("network", 10, f"Turn on flow logs for VPC {', '.join(silent)}."))
+        plain = [volume["name"] for volume in context.get("aws_ebs_volumes", []) if not volume["encrypted"]]
+        if plain:
+            found.append(("data", 20, f"Disks are not encrypted: {', '.join(plain)}."))
         return found
 
     def _score_k8s_mesh(self, mesh: dict[str, Any]) -> dict[str, Any]:
@@ -395,7 +422,7 @@ class SovereigntyGovernor:
         def admits_anyone(rule: dict[str, Any]) -> bool:
             peers = rule.get("from") or []
             return not peers or any(
-                (peer.get("ipBlock") or {}).get("cidr") in ANY_ADDRESS
+                covers_internet((peer.get("ipBlock") or {}).get("cidr", ""))
                 or ("ipBlock" not in peer and not peer.get("namespaceSelector") and not peer.get("podSelector")
                     and "namespaceSelector" in peer)
                 for peer in peers
@@ -524,12 +551,16 @@ class SovereigntyGovernor:
                 tips.append(
                     f"Admission: Namespace {ns_name} lacks pod-security.kubernetes.io/enforce=restricted|baseline."
                 )
-        if "mutating_webhooks" in mesh and not any(
-            "istio" in (w.get("metadata", {}).get("name") or "").lower() for w in mesh.get("mutating_webhooks", [])
-        ):
-            tips.append("Admission: no Istio MutatingWebhookConfiguration found for mesh injection.")
-        if "validating_webhooks" in mesh and not any(
-            "istio" in (w.get("metadata", {}).get("name") or "").lower() for w in mesh.get("validating_webhooks", [])
-        ):
-            tips.append("Admission: no Istio ValidatingWebhookConfiguration found for mesh policy validation.")
+        def works(configs: list[dict[str, Any]]) -> bool:
+            return any(
+                "istio" in (config.get("metadata", {}).get("name") or "").lower()
+                and config.get("webhooks")
+                and all(hook.get("failurePolicy", "Fail") == "Fail" for hook in config["webhooks"])
+                for config in configs
+            )
+
+        if "mutating_webhooks" in mesh and not works(mesh["mutating_webhooks"]):
+            tips.append("Admission: no enforcing Istio MutatingWebhookConfiguration found for mesh injection.")
+        if "validating_webhooks" in mesh and not works(mesh["validating_webhooks"]):
+            tips.append("Admission: no enforcing Istio ValidatingWebhookConfiguration found for mesh policy validation.")
         return tips

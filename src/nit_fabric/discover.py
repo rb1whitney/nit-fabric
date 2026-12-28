@@ -8,7 +8,7 @@ from typing import Any
 
 from nit_fabric.aws_discoverer import AWSDiscoverer
 from nit_fabric.gcp_discoverer import GCPDiscoverer
-from nit_fabric.k8s_discoverer import K8sDiscoverer
+from nit_fabric.k8s_discoverer import APP_NAMESPACE, K8sDiscoverer
 from nit_fabric.sovereignty_governor import SovereigntyGovernor
 
 # --- SRE Configuration: Professional Logging ---
@@ -20,8 +20,9 @@ logging.basicConfig(
 logger = logging.getLogger("nit-fabric.discovery")
 
 class CloudDiscoverer:
-    def __init__(self, mode: str = "mock"):
+    def __init__(self, mode: str = "mock", namespace: str = APP_NAMESPACE):
         self.mode = mode
+        self.namespace = namespace
         self.aws_disc = AWSDiscoverer()
         self.gcp_disc = GCPDiscoverer()
         self.governor = SovereigntyGovernor()
@@ -33,7 +34,7 @@ class CloudDiscoverer:
             context = self._get_mock_data()
         elif self.mode == "k3s":
             logger.info("Initiating K3S discovery sequence...")
-            context = {"mode": "k3s", "k8s_mesh": K8sDiscoverer().discover_all()}
+            context = {"mode": "k3s", "k8s_mesh": K8sDiscoverer(self.namespace).discover_all()}
         else:
             logger.info(f"Initiating {self.mode.upper()} discovery sequence...")
             # Run high-res AWS discoverer
@@ -58,19 +59,18 @@ class CloudDiscoverer:
                         parent_id = f"{parent.get('type')}s/{parent.get('id')}"
                 except Exception as e:
                     logger.warning(f"Could not resolve project parent hierarchy: {e}")
-                    unverified_sources.append({
-                        "source": "gcp_hierarchical_firewalls",
-                        "reason": f"could not resolve project parent hierarchy: {e}",
-                    })
+                    # Without the parent nobody knows whether these apply, so they must not be waved through
+                    unverified_sources += [
+                        {"source": source, "reason": f"could not resolve project parent hierarchy: {e}"}
+                        for source in ("gcp_hierarchical_firewalls", "gcp_vpc_sc")
+                    ]
 
             if project_id:
                 gcp_data = self.gcp_disc.discover_all(project_id, parent_id)
-                gcp_unverified = gcp_data.get("unverified_sources", [])
-                seen = {item.get("source") for item in gcp_unverified}
-                for item in unverified_sources:
-                    if item.get("source") not in seen:
-                        gcp_unverified.append(item)
-                gcp_data["unverified_sources"] = gcp_unverified
+                known = {item["source"] for item in unverified_sources}
+                gcp_data["unverified_sources"] = unverified_sources + [
+                    item for item in gcp_data.get("unverified_sources", []) if item.get("source") not in known
+                ]
                 # Both clouds report NAT gateways; unknown in both is the only way to stay unknown
                 nats = [d["nat_gateways"] for d in (aws_data, gcp_data) if d.get("nat_gateways") is not None]
                 context.update(gcp_data)
@@ -150,6 +150,7 @@ def main():
     default_output = Path(__file__).parent.parent.parent / "out" / "context.json"
     parser.add_argument("--output", default=str(default_output), help="Output file")
     parser.add_argument("--verbose", action="store_true", help="Show raw CLI commands being executed")
+    parser.add_argument("--namespace", default=APP_NAMESPACE, help="Namespace to scan in k3s mode")
     args = parser.parse_args()
 
     if args.verbose:
@@ -158,10 +159,10 @@ def main():
     # Ensure output directory exists
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
-    discoverer = CloudDiscoverer(mode=args.mode)
+    discoverer = CloudDiscoverer(mode=args.mode, namespace=args.namespace)
     try:
         truth_report = discoverer.discover_all()
-    except RuntimeError as e:
+    except (RuntimeError, ValueError, KeyError) as e:
         logger.error(f"Discovery failed: {e}")
         # A report from an earlier run must not pass for this one
         Path(args.output).unlink(missing_ok=True)
@@ -172,6 +173,9 @@ def main():
     )
     for tip in truth_report["remediation_tips"]:
         logger.warning(tip)
+    for item in truth_report.get("unverified_sources", []):
+        note = "not in use" if item.get("not_applicable") else "not verified"
+        logger.warning(f"{item['source']}: {note}")
 
     with open(args.output, "w") as f:
         json.dump(truth_report, f, indent=2)

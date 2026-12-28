@@ -6,6 +6,12 @@ from typing import Any
 
 logger = logging.getLogger("nit-fabric.discovery.gcp")
 
+# The project does not use the service at all, which is not the same as being refused an answer
+NOT_IN_USE = ("SERVICE_DISABLED", "has not been used in project")
+# Registries where only the maintainers can publish, so allowing all of them opens nothing to strangers
+CLOSED_REGISTRIES = ("gke.gcr.io", "registry.k8s.io")
+
+
 class GCPDiscoverer:
     def __init__(self):
         pass
@@ -215,8 +221,26 @@ class GCPDiscoverer:
         if isinstance(endpoints, dict) and isinstance(endpoints.get("ipEndpointsConfig"), dict):
             public_ip = cls._flag(endpoints["ipEndpointsConfig"], "enablePublicEndpoint")
             public_dns = cls._flag(endpoints.get("dnsEndpointConfig"), "allowExternalTraffic")
-            return not (public_ip or public_dns)
+            if public_ip or public_dns:
+                return False
+            return None if public_dns is None else True
         return cls._flag(cluster.get("privateClusterConfig"), "enablePrivateEndpoint")
+
+    @staticmethod
+    def _binauthz_bypassed(policy: dict[str, Any]) -> bool:
+        """An allowlist entry or a narrower rule can let any image in, however strict the default rule is."""
+        for entry in policy.get("admissionWhitelistPatterns") or []:
+            host, _, image = entry.get("namePattern", "").partition("/")
+            # A wildcard in the first part after the host covers names that anyone can register
+            if "*" in host or ("*" in image.split("/")[0] and ":" not in image and "@" not in image
+                               and host not in CLOSED_REGISTRIES):
+                return True
+        return any(
+            rule.get("evaluationMode") == "ALWAYS_ALLOW"
+            for kind in ("kubernetesNamespaceAdmissionRules", "kubernetesServiceAccountAdmissionRules",
+                         "istioServiceIdentityAdmissionRules")
+            for rule in (policy.get(kind) or {}).values()
+        )
 
     def apply_binauthz_policy(self, project_id: str, clusters: list[dict[str, Any]]) -> None:
         """A cluster set to enforce is only as strict as the project policy it enforces."""
@@ -235,10 +259,13 @@ class GCPDiscoverer:
         if not isinstance(default_rule, dict):
             raise RuntimeError("Binary Authorization policy has no defaultAdmissionRule")
         cluster_rules = policy.get("clusterAdmissionRules") or {}
+        bypassed = self._binauthz_bypassed(policy)
         for cluster in enforced:
             rule = cluster_rules.get(f"{cluster['location']}.{cluster['name']}", default_rule)
             if rule.get("evaluationMode") == "ALWAYS_ALLOW":
                 cluster["binary_authorization"] = "ALWAYS_ALLOW"
+            elif bypassed:
+                cluster["binary_authorization"] = "BYPASSED"
             elif rule.get("enforcementMode") == "ENFORCED_BLOCK_AND_AUDIT_LOG":
                 cluster["binary_authorization"] = "ENFORCED"
             else:
@@ -360,6 +387,7 @@ class GCPDiscoverer:
                 "resource": f["finding"]["resourceName"],
                 "severity": f["finding"]["severity"]
             } for f in data
+            if f["finding"].get("state", "ACTIVE") == "ACTIVE" and f["finding"].get("mute") != "MUTED"
         ]
 
     def get_resource_locations(self, project_id: str) -> list[dict[str, Any]]:
@@ -408,14 +436,17 @@ class GCPDiscoverer:
 
     def discover_all(self, project_id: str, parent_id: str = "") -> dict[str, Any]:
         """Orchestrates comprehensive GCP sovereignty mapping."""
-        unverified_sources: list[dict[str, str]] = []
+        unverified_sources: list[dict[str, Any]] = []
 
         def _optional(source: str, fn, default: Any):
             try:
                 return fn()
             except Exception as e:
                 logger.warning(f"Optional GCP source '{source}' unverified: {e}")
-                unverified_sources.append({"source": source, "reason": str(e)})
+                item: dict[str, Any] = {"source": source, "reason": str(e)}
+                if any(sign in str(e) for sign in NOT_IN_USE) or (source == "gcp_vpc_sc" and not parent_id):
+                    item["not_applicable"] = True
+                unverified_sources.append(item)
                 return default
 
         project_meta = _optional(
@@ -501,6 +532,7 @@ class GCPDiscoverer:
             unverified_sources.append({
                 "source": "gcp_hierarchical_firewalls",
                 "reason": "no parent org/folder ID resolved",
+                "not_applicable": True,
             })
 
         result["unverified_sources"] = unverified_sources

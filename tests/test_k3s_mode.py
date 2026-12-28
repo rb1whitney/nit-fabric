@@ -112,7 +112,8 @@ class TestK3sScoring(unittest.TestCase):
             mesh["authorization_policies"].append(obj("side-door", {"action": "ALLOW", "rules": [open_rule]}))
             self.assert_non_compliant(mesh, "side-door")
         for ingress in ({}, {"ports": [{"port": 8000}]}, {"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]},
-                        {"from": [{"ipBlock": {"cidr": "::/0"}}]}, {"from": [{"namespaceSelector": {}}]}):
+                        {"from": [{"ipBlock": {"cidr": "::/0"}}]},
+                        {"from": [{"ipBlock": {"cidr": "128.0.0.0/1"}}]}, {"from": [{"namespaceSelector": {}}]}):
             mesh = healthy_mesh()
             mesh["network_policies"].append(obj("side-gate", {"podSelector": {}, "ingress": [ingress]}))
             self.assert_non_compliant(mesh, "side-gate")
@@ -147,6 +148,16 @@ class TestK3sScoring(unittest.TestCase):
             pod["metadata"]["labels"] = {"verify-deployment/probe": "true"}
             mesh["pods"].append(pod)
             self.assertEqual(score(mesh)["compliance_status"], status, name)
+
+    def test_a_webhook_that_does_nothing_is_not_admission_control(self):
+        for key in ("mutating_webhooks", "validating_webhooks"):
+            for hooks in ([], [{"name": "x", "failurePolicy": "Ignore"}]):
+                mesh = healthy_mesh()
+                mesh[key] = [obj("istio-thing", namespace="", webhooks=hooks)]
+                self.assert_non_compliant(mesh, "WebhookConfiguration")
+
+    def test_the_result_says_what_was_scanned(self):
+        self.assertEqual(score(healthy_mesh())["scope"], f"namespace {NS} only")
 
     def test_each_mandatory_control(self):
         for key, expected in (
@@ -251,8 +262,10 @@ def fake_kubectl(mesh):
             "istio_deployments": [obj("istiod", namespace="istio-system", status={"availableReplicas": 1})],
             "istio_daemonsets": [obj("istio-cni-node", namespace="istio-system",
                                      status={"desiredNumberScheduled": 1, "numberReady": 1})],
-            "mutating_webhooks": [obj("istio-sidecar-injector", namespace="")],
-            "validating_webhooks": [obj("istio-validator-istio-system", namespace="")],
+            "mutating_webhooks": [obj("istio-sidecar-injector", namespace="",
+                                      webhooks=[{"name": "i", "failurePolicy": "Fail"}])],
+            "validating_webhooks": [obj("istio-validator-istio-system", namespace="",
+                                        webhooks=[{"name": "v", "failurePolicy": "Fail"}])],
         }
         items = mesh.get(key, defaults.get(key, []))
         return MagicMock(returncode=0, stdout=json.dumps({"items": copy.deepcopy(items)}), stderr="")

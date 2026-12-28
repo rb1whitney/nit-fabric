@@ -21,6 +21,7 @@ def main():
     # Scan command
     scan_parser = subparsers.add_parser("scan", help="Execute security and connectivity scan")
     scan_parser.add_argument("--mode", choices=["mock", "cli", "terraform", "k3s"], default="mock", help="Discovery mode")
+    scan_parser.add_argument("--namespace", help="Namespace to scan in k3s mode")
     scan_parser.add_argument("--verbose", action="store_true", help="Show raw CLI commands during discovery")
 
     # Visualize command
@@ -67,10 +68,14 @@ def main():
             cmd = [sys.executable, str(base_dir / "discover.py"), "--mode", args.mode]
             if args.verbose:
                 cmd.append("--verbose")
+            if args.namespace:
+                cmd += ["--namespace", args.namespace]
             subprocess.run(cmd, check=True)
             subprocess.run([sys.executable, str(base_dir / "security_graph.py")], check=True)
-            status = json.loads((out_dir / "context.json").read_text())["compliance_status"]
-            print(f"### Verdict: {status} ###")
+            report = json.loads((out_dir / "context.json").read_text())
+            status = report["compliance_status"]
+            notes = [note for note in ("invented mock data" if args.mode == "mock" else "", report.get("scope")) if note]
+            print(f"### Verdict: {status}{f' ({chr(44).join(notes)})' if notes else ''} ###")
             # Mock findings are invented, so they must not fail a pipeline
             if args.mode != "mock" and status != "COMPLIANT":
                 sys.exit(2)

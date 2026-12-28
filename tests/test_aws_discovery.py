@@ -35,6 +35,7 @@ def healthy():
             {"VpcId": "vpc-1", "CidrBlock": "10.0.0.0/16", "Tags": [{"Key": "nit-fabric:managed", "Value": "true"}]},
             {"VpcId": "vpc-2", "CidrBlock": "172.31.0.0/16", "IsDefault": True},
         ]},
+        "DescribeRegions": {"Regions": [{"RegionName": "us-east-2"}]},
         "DescribeFlowLogs": {"FlowLogs": [{"ResourceId": "vpc-1", "FlowLogStatus": "ACTIVE"}]},
         "DescribeVpcEndpoints": {"VpcEndpoints": [
             {"VpcId": "vpc-1", "ServiceName": "com.amazonaws.us-east-2.s3", "VpcEndpointType": "Gateway"}]},
@@ -82,8 +83,10 @@ def scan(**changes):
     """Only the network call is replaced: real boto3 clients still reject a wrong operation or parameter."""
     responses = {**healthy(), **changes}
 
-    def reply(_client, operation, _params):
+    def reply(client, operation, params):
         answer = responses[operation]
+        if callable(answer) and not isinstance(answer, Exception):
+            answer = answer(client.meta.region_name, params)
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -124,7 +127,8 @@ class TestAWSDiscovery(unittest.TestCase):
         self.assertEqual(found["route_tables"][0]["routes"][0]["target"], "nat-1")
 
     def test_only_tagged_functions_with_a_url_are_probes(self):
-        self.assertEqual(scan()["aws_probes"], [{"name": "probe", "url": "https://probe.example/", "cloud": "aws"}])
+        self.assertEqual(scan()["aws_probes"], [
+            {"name": "probe", "url": "https://probe.example/", "cloud": "aws", "region": "us-east-2"}])
         self.assertEqual(scan(ListTags={"Tags": {}})["aws_probes"], [])
         self.assertEqual(scan(GetFunctionUrlConfig=error("ResourceNotFoundException"))["aws_probes"], [])
         refused = scan(ListFunctions=error("AccessDeniedException"))
@@ -200,7 +204,10 @@ class TestAWSDiscovery(unittest.TestCase):
              "does not pin aud"),
             (role("r", "*", {"StringEquals": {"aws:PrincipalOrgID": "o-1"}}), None),
             (role("r", {"Federated": "accounts.google.com"}, {"StringEquals": {"accounts.google.com:aud": "a"}}), None),
-            (role("r", {"Federated": f"arn:aws:iam::{ACCOUNT}:saml-provider/idp"}), None),
+            (role("r", {"Federated": f"arn:aws:iam::{ACCOUNT}:saml-provider/idp"}), "does not pin SAML:aud"),
+            (role("r", {"AWS": other}, {"StringEquals": {"sts:ExternalId": ""}}), "without an external ID"),
+            (role("r", {"Federated": f"arn:aws:iam::{ACCOUNT}:saml-provider/idp"},
+                  {"StringEquals": {"SAML:aud": "https://signin.aws.amazon.com/saml"}}), None),
             (role("r", {"AWS": other}, {"StringEquals": {"sts:ExternalId": "e"}}), None),
             (role("r", {"AWS": other}, {"StringEquals": {"sts:externalid": "e"}}), None),
             (role("r", {"Federated": OIDC}, {"StringEquals": {sub: "s", aud: "a"}}), None),
@@ -214,6 +221,81 @@ class TestAWSDiscovery(unittest.TestCase):
                 self.assertEqual(result["compliance_status"], "COMPLIANT")
         inside = [role("r", {"Service": "ec2.amazonaws.com"}), role("r", {"AWS": f"arn:aws:iam::{ACCOUNT}:root"})]
         self.assertEqual(scan(ListRoles={"Roles": inside})["aws_external_trust"], [])
+
+
+TWO_REGIONS = {"Regions": [{"RegionName": "us-east-2"}, {"RegionName": "eu-west-1"}]}
+
+
+class TestEveryRegion(unittest.TestCase):
+    def other_region(self, operation, answer):
+        """The healthy account, except for one answer in the second region."""
+        return {"DescribeRegions": TWO_REGIONS,
+                operation: lambda region, _: answer if region == "eu-west-1" else healthy()[operation]}
+
+    def test_a_problem_in_another_region_is_found_and_located(self):
+        open_group = {"SecurityGroups": [{"GroupId": "sg-9", "GroupName": "old", "IpPermissions": [
+            {"IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]}]}
+        for operation, answer, text in (
+            ("DescribeSecurityGroups", open_group, "sg-9"),
+            ("ListDetectors", {"DetectorIds": []}, "GuardDuty is off in eu-west-1"),
+        ):
+            result = verdict(**self.other_region(operation, answer))
+            self.assertEqual(result["compliance_status"], "NON_COMPLIANT", operation)
+            self.assertIn(text, " ".join(result["remediation_tips"]))
+        groups = scan(**self.other_region("DescribeSecurityGroups", open_group))["aws_security_groups"]
+        self.assertEqual([(g["id"], g["region"]) for g in groups], [("sg-1", "us-east-2"), ("sg-9", "eu-west-1")])
+
+    def test_an_unused_region_does_not_need_guardduty(self):
+        empty = {"DescribeVpcs": {"Vpcs": [{"VpcId": "d", "CidrBlock": "172.31.0.0/16", "IsDefault": True}]},
+                 "ListClusters": {"clusters": []}, "DescribeVolumes": {"Volumes": []},
+                 "DescribeNatGateways": {"NatGateways": []}, "ListFunctions": {"Functions": []},
+                 "ListDetectors": {"DetectorIds": []}}
+        changes = {"DescribeRegions": TWO_REGIONS}
+        for operation, answer in empty.items():
+            changes.update(self.other_region(operation, answer))
+        self.assertEqual(verdict(**changes)["compliance_status"], "COMPLIANT")
+
+    def test_a_region_that_cannot_be_read_is_unverified(self):
+        def denied(region, _):
+            if region == "eu-west-1":
+                raise error("AccessDenied")
+            return healthy()["DescribeSecurityGroups"]
+
+        found = scan(DescribeRegions=TWO_REGIONS, DescribeSecurityGroups=denied)
+        self.assertNotIn("aws_security_groups", found)
+        self.assertIn("eu-west-1", found["unverified_sources"][0]["reason"])
+        self.assertEqual(SovereigntyGovernor().calculate_score(found)["compliance_status"], "UNVERIFIED")
+        self.assertEqual(verdict(DescribeRegions=error("AccessDenied"))["compliance_status"], "UNVERIFIED")
+
+
+class TestMoreFalsePasses(unittest.TestCase):
+    def test_each_is_caught(self):
+        trail = {"trailList": [{"Name": "one", "TrailARN": "arn", "IsMultiRegionTrail": False}]}
+
+        def halves(*cidrs):
+            return {"SecurityGroups": [{"GroupId": "sg-1", "GroupName": "n", "IpPermissions": [
+                {"IpRanges": [{"CidrIp": c}]} for c in cidrs]}]}
+
+        for changes, text in (
+            ({"DescribeTrails": trail}, "every region"),
+            ({"DescribeFlowLogs": {"FlowLogs": []}}, "vpc-1"),
+            ({"DescribeVolumes": {"Volumes": [{"VolumeId": "vol-9", "Encrypted": False}]}}, "vol-9"),
+            ({"DescribeSecurityGroups": halves("0.0.0.0/1", "128.0.0.0/1")}, "sg-1"),
+        ):
+            result = verdict(**changes)
+            self.assertEqual(result["compliance_status"], "NON_COMPLIANT", text)
+            self.assertIn(text, " ".join(result["remediation_tips"]))
+
+    def test_unreadable_encryption_is_unverified(self):
+        self.assertEqual(verdict(DescribeVolumes=error("AccessDenied"))["compliance_status"], "UNVERIFIED")
+
+    def test_buckets_on_later_pages_are_read(self):
+        def buckets(_, params):
+            if params.get("ContinuationToken"):
+                return {"Buckets": [{"Name": "second"}]}
+            return {"Buckets": [{"Name": "first"}], "ContinuationToken": "more"}
+
+        self.assertEqual([b["name"] for b in scan(ListBuckets=buckets)["aws_s3_buckets"]], ["first", "second"])
 
 
 class TestBothClouds(unittest.TestCase):

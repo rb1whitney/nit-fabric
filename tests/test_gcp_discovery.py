@@ -78,7 +78,7 @@ class TestLiveGcloudShapes(unittest.TestCase):
         self.assertTrue(any("private control-plane endpoint" in t for t in result["remediation_tips"]))
 
     def test_private_endpoint_shapes(self):
-        private_ip = {"ipEndpointsConfig": {"enabled": True}}
+        private_ip = {"dnsEndpointConfig": {}, "ipEndpointsConfig": {"enabled": True}}
         self.assertIs(self._cluster(controlPlaneEndpointsConfig=private_ip)["private_endpoint_enabled"], True)
         open_dns = {"dnsEndpointConfig": {"allowExternalTraffic": True}, "ipEndpointsConfig": {"enabled": True}}
         self.assertIs(self._cluster(controlPlaneEndpointsConfig=open_dns)["private_endpoint_enabled"], False)
@@ -106,6 +106,59 @@ class TestLiveGcloudShapes(unittest.TestCase):
         policy = {**ALLOW_POLICY, "clusterAdmissionRules": {
             "us-central1.live-gke": DENY_POLICY["defaultAdmissionRule"]}}
         self.assertEqual(self._discover(policy)["gke_clusters"][0]["binary_authorization"], "ENFORCED")
+
+    def test_a_binauthz_policy_with_a_hole_is_not_enforced(self):
+        strict = {"defaultAdmissionRule": {"evaluationMode": "ALWAYS_DENY",
+                                           "enforcementMode": "ENFORCED_BLOCK_AND_AUDIT_LOG"}}
+        allow = {"evaluationMode": "ALWAYS_ALLOW", "enforcementMode": "ENFORCED_BLOCK_AND_AUDIT_LOG"}
+
+        def result(**changes):
+            clusters = [{"name": "c", "location": "l", "binary_authorization": "ENFORCED"}]
+            disc = GCPDiscoverer()
+            with patch.object(disc, "_query", return_value={**strict, **changes}):
+                disc.apply_binauthz_policy("p", clusters)
+            return clusters[0]["binary_authorization"]
+
+        def images(*patterns):
+            return {"admissionWhitelistPatterns": [{"namePattern": p} for p in patterns]}
+
+        self.assertEqual(result(), "ENFORCED")
+        self.assertEqual(result(**images("gke.gcr.io/**", "registry.k8s.io/*", "docker.io/org/*")), "ENFORCED")
+        for pattern in ("*", "**", "docker.io/*", "docker.io/**", "docker.io/l**"):
+            self.assertEqual(result(**images(pattern)), "BYPASSED", pattern)
+        for kind in ("kubernetesNamespaceAdmissionRules", "kubernetesServiceAccountAdmissionRules",
+                     "istioServiceIdentityAdmissionRules"):
+            self.assertEqual(result(**{kind: {"default": allow}}), "BYPASSED", kind)
+
+    def test_sources_that_do_not_apply_are_told_apart_from_refused_ones(self):
+        disc = GCPDiscoverer()
+        for reason, unused in (("SERVICE_DISABLED", True), ("PERMISSION_DENIED", False)):
+            def query(cmd, reason=reason, **_):
+                if "scc" in cmd:
+                    raise RuntimeError(reason)
+                return {} if "describe" in cmd or "get-iam-policy" in cmd else []
+
+            with patch.object(disc, "_query", side_effect=query):
+                found = {u["source"]: u for u in disc.discover_all("p")["unverified_sources"]}
+            self.assertEqual(found["gcp_scc_findings"].get("not_applicable", False), unused, reason)
+            self.assertTrue(found["gcp_vpc_sc"]["not_applicable"])
+            self.assertTrue(found["gcp_hierarchical_firewalls"]["not_applicable"])
+
+    def test_closed_and_muted_scc_findings_are_left_out(self):
+        disc = GCPDiscoverer()
+        base = {"category": "c", "resourceName": "r", "severity": "HIGH"}
+        with patch.object(disc, "_query", return_value=[
+            {"finding": {**base, "state": "ACTIVE"}}, {"finding": {**base, "state": "INACTIVE"}},
+            {"finding": {**base, "state": "ACTIVE", "mute": "MUTED"}},
+        ]):
+            self.assertEqual(len(disc.get_scc_findings("p")), 1)
+
+    def test_unknown_dns_endpoint_is_not_private(self):
+        def private(**endpoints):
+            return GCPDiscoverer._private_endpoint({"controlPlaneEndpointsConfig": endpoints})
+
+        self.assertIsNone(private(ipEndpointsConfig={"enabled": True}))
+        self.assertFalse(private(ipEndpointsConfig={"enablePublicEndpoint": True}))
 
     def test_unreadable_binauthz_policy_is_unknown_and_reported(self):
         context = self._discover(RuntimeError("PERMISSION_DENIED"))

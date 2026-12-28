@@ -1,12 +1,15 @@
-"""Read-only discovery of one AWS account in one region.
+"""Read-only discovery of one AWS account in every region it has turned on.
 
 A source that could not be read is left out of the result and listed under `unverified_sources`.
 An empty list therefore always means "asked, and there are none"."""
 
 import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
+
+from nit_fabric.addresses import covers_internet
 
 try:
     import boto3
@@ -23,7 +26,7 @@ except ImportError:
 
 logger = logging.getLogger("nit-fabric.discovery.aws")
 
-ANYWHERE = ("0.0.0.0/0", "::/0")
+REGIONAL_SERVICES = ("ec2", "guardduty", "config", "eks", "lambda")
 
 
 def _error_code(error: Exception) -> str:
@@ -35,7 +38,8 @@ def _as_list(value: Any) -> list[Any]:
 
 
 class AWSDiscoverer:
-    def __init__(self) -> None:
+    def __init__(self, region: str | None = None) -> None:
+        self._region = region
         self._clients: dict[str, Any] = {}
 
     def _client(self, service: str) -> Any:
@@ -43,7 +47,7 @@ class AWSDiscoverer:
             raise RuntimeError("boto3 is not installed")
         if service not in self._clients:
             config = Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 3, "mode": "standard"})
-            self._clients[service] = boto3.client(service, config=config)
+            self._clients[service] = boto3.client(service, region_name=self._region, config=config)
         return self._clients[service]
 
     def _pages(self, service: str, operation: str, key: str, **params: Any) -> list[dict[str, Any]]:
@@ -61,6 +65,10 @@ class AWSDiscoverer:
             "region": self._client("ec2").meta.region_name,
             "signed_in_as_root": identity["Arn"].endswith(":root"),
         }
+
+    def get_regions(self) -> list[str]:
+        """Only regions turned on for this account; nothing can run in the others."""
+        return [region["RegionName"] for region in self._client("ec2").describe_regions()["Regions"]]
 
     # --- network ---
 
@@ -97,7 +105,7 @@ class AWSDiscoverer:
             for rule in group.get("IpPermissions", []):
                 sources = [r["CidrIp"] for r in rule.get("IpRanges", [])]
                 sources += [r["CidrIpv6"] for r in rule.get("Ipv6Ranges", [])]
-                if any(source in ANYWHERE for source in sources):
+                if any(covers_internet(source) for source in sources):
                     ports = "all" if "FromPort" not in rule else f"{rule['FromPort']}-{rule['ToPort']}"
                     open_ports.append(ports)
             groups.append({
@@ -188,7 +196,7 @@ class AWSDiscoverer:
     def get_s3_buckets(self) -> list[dict[str, Any]]:
         s3 = self._client("s3")
         buckets = []
-        for bucket in s3.list_buckets().get("Buckets", []):
+        for bucket in self._pages("s3", "list_buckets", "Buckets"):
             name = bucket["Name"]
             try:
                 settings = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
@@ -251,10 +259,10 @@ class AWSDiscoverer:
     def _judge_trust(kind: str, value: str, conditions: dict[str, Any], account_id: str) -> dict[str, Any] | None:
         # Only StringEquals pins a value: the other operators allow wildcards or a missing key.
         # AWS ignores case in condition keys.
-        exact = {key.lower() for key in conditions.get("StringEquals", {})}
+        exact = {key.lower() for key, values in conditions.get("StringEquals", {}).items() if all(_as_list(values))}
         if kind == "Federated":
             if ":saml-provider/" in value:
-                return {"kind": "federated", "problem": None}
+                return {"kind": "federated", "problem": None if "saml:aud" in exact else "does not pin SAML:aud"}
             if ":oidc-provider/" not in value:
                 # Built-in providers such as Cognito, Google, Amazon and Facebook serve everyone's applications
                 pinned = {f"{value}:aud".lower(), f"{value}:app_id".lower()} & exact
@@ -307,7 +315,7 @@ class AWSDiscoverer:
                 "version": cluster["version"],
                 "public_endpoint": network["endpointPublicAccess"],
                 "public_to_world": network["endpointPublicAccess"]
-                and any(cidr in ANYWHERE for cidr in network.get("publicAccessCidrs", ["0.0.0.0/0"])),
+                and any(covers_internet(cidr) for cidr in network.get("publicAccessCidrs", ["0.0.0.0/0"])),
                 "secrets_encrypted": any(
                     "secrets" in item.get("resources", []) for item in cluster.get("encryptionConfig", [])
                 ),
@@ -332,39 +340,83 @@ class AWSDiscoverer:
             probes.append({"name": function["FunctionName"], "url": url, "cloud": "aws"})
         return probes
 
+    def _regional_queries(self) -> dict[str, Callable[[], list[dict[str, Any]]]]:
+        return {
+            "vpcs": self.get_vpcs,
+            "aws_security_groups": self.get_security_groups,
+            "nat_gateways": self.get_nat_gateways,
+            "transit_gateways": self.get_transit_gateways,
+            "route_tables": self.get_route_tables,
+            "aws_ebs_volumes": self.get_ebs_volumes,
+            "aws_guardduty_detectors": self.get_guardduty_detectors,
+            "aws_config_recorders": self.get_config_recorders,
+            "aws_eks_clusters": self.get_eks_clusters,
+            "aws_probes": self.get_probes,
+        }
+
+    def _scan_region(self) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+        found, errors = {}, {}
+        for source, query in self._regional_queries().items():
+            try:
+                found[source] = [{**item, "region": self._region} for item in query()]
+            except (ClientError, BotoCoreError, RuntimeError) as error:
+                errors[source] = f"{self._region}: {error}"
+        return found, errors
+
+    @staticmethod
+    def _in_use(found: dict[str, list[dict[str, Any]]]) -> bool:
+        """Every region starts with a default VPC, so that alone does not count. Unread sources might hide something."""
+        signs = ("aws_eks_clusters", "aws_ebs_volumes", "nat_gateways", "aws_probes")
+        return any(found.get(source, True) for source in signs) or any(
+            not vpc["is_default"] for vpc in found.get("vpcs", [{"is_default": False}]))
+
     def discover_all(self) -> dict[str, Any]:
         result: dict[str, Any] = {}
         unverified: list[dict[str, str]] = []
+
+        def refuse(source: str, reason: str) -> None:
+            logger.warning(f"{source} unverified: {reason}")
+            unverified.append({"source": source, "reason": reason})
 
         def collect(source: str, query: Callable[[], Any]) -> None:
             try:
                 result[source] = query()
             except (ClientError, BotoCoreError, RuntimeError) as error:
-                logger.warning(f"{source} unverified: {error}")
-                unverified.append({"source": source, "reason": str(error)})
+                refuse(source, str(error))
 
         collect("aws_account", self.get_account)
         if "aws_account" in result:
-            account_id = result["aws_account"]["account_id"]
+            account_id, home = result["aws_account"]["account_id"], result["aws_account"]["region"]
             for source, query in (
-                ("vpcs", self.get_vpcs),
-                ("aws_security_groups", self.get_security_groups),
-                ("nat_gateways", self.get_nat_gateways),
-                ("transit_gateways", self.get_transit_gateways),
+                ("aws_regions", self.get_regions),
                 ("direct_connect_gateways", self.get_direct_connect_gateways),
-                ("route_tables", self.get_route_tables),
                 ("aws_s3_account_block", lambda: self.get_s3_account_block(account_id)),
                 ("aws_s3_buckets", self.get_s3_buckets),
-                ("aws_ebs_volumes", self.get_ebs_volumes),
                 ("aws_iam_summary", self.get_iam_summary),
                 ("aws_access_keys", self.get_access_keys),
                 ("aws_external_trust", lambda: self.get_external_trust(account_id)),
                 ("aws_cloudtrails", self.get_cloudtrails),
-                ("aws_guardduty_detectors", self.get_guardduty_detectors),
-                ("aws_config_recorders", self.get_config_recorders),
-                ("aws_eks_clusters", self.get_eks_clusters),
-                ("aws_probes", self.get_probes),
             ):
                 collect(source, query)
+
+            regions = sorted(result.get("aws_regions", [home]), key=lambda name: (name != home, name))
+            scanners = [AWSDiscoverer(region) for region in regions]
+            for scanner in scanners:
+                # boto3 may only create clients from one thread; using them from several is fine
+                for service in REGIONAL_SERVICES:
+                    scanner._client(service)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                scans = list(pool.map(AWSDiscoverer._scan_region, scanners))
+            for source in self._regional_queries():
+                errors = [failed[source] for _, failed in scans if source in failed]
+                if errors:
+                    refuse(source, "; ".join(errors))
+                else:
+                    result[source] = [item for found, _ in scans for item in found[source]]
+            if "aws_regions" in result:
+                result["aws_regions"] = [
+                    {"name": region, "in_use": region == home or self._in_use(found)}
+                    for region, (found, _) in zip(regions, scans, strict=True)
+                ]
         result["unverified_sources"] = unverified
         return result

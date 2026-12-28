@@ -62,6 +62,24 @@ class TestSovereigntyGovernor(unittest.TestCase):
         self.assertIn("gcp_firewall_rules", missing)
         self.assertIn("gcp_iam_policies", missing)
 
+    def test_unreadable_security_sources_block_compliant(self):
+        clean = {key: [] for key in MANDATORY_GCP_KEYS}
+        for source, status in (("gcp_scc_findings", "UNVERIFIED"), ("gcp_vpc_sc", "UNVERIFIED"),
+                               ("gcp_peerings", "COMPLIANT")):
+            item = {"source": source, "reason": "PERMISSION_DENIED"}
+            res = SovereigntyGovernor().calculate_score({**clean, "unverified_sources": [item]})
+            self.assertEqual(res["compliance_status"], status, source)
+            unused = {**item, "not_applicable": True}
+            res = SovereigntyGovernor().calculate_score({**clean, "unverified_sources": [unused]})
+            self.assertEqual(res["compliance_status"], "COMPLIANT", source)
+
+    def test_serious_scc_findings_fail(self):
+        clean = {key: [] for key in MANDATORY_GCP_KEYS}
+        for severity, status in (("CRITICAL", "NON_COMPLIANT"), ("HIGH", "NON_COMPLIANT"), ("LOW", "COMPLIANT")):
+            finding = {"category": "OPEN_THING", "resource": "r", "severity": severity}
+            res = SovereigntyGovernor().calculate_score({**clean, "gcp_scc_findings": [finding]})
+            self.assertEqual(res["compliance_status"], status, severity)
+
     def test_optional_unverified_sources_do_not_block_compliant(self):
         context = {
             "gcp_instances": [{"name": "inst-1", "has_external_ip": False}],
@@ -77,12 +95,12 @@ class TestSovereigntyGovernor(unittest.TestCase):
                 "database_encryption_state": "ENCRYPTED",
             }],
             "gcp_subnets": [{"name": "sub-1", "region": "us-central1"}],
-            "unverified_sources": [{"source": "gcp_scc_findings", "reason": "PERMISSION_DENIED"}],
+            "unverified_sources": [{"source": "gcp_peerings", "reason": "PERMISSION_DENIED"}],
         }
         res = SovereigntyGovernor().calculate_score(context)
         self.assertEqual(res["compliance_status"], "COMPLIANT")
         self.assertEqual(res["sovereignty_score"], 100.0)
-        self.assertEqual(res["unverified_sources"][0]["source"], "gcp_scc_findings")
+        self.assertEqual(res["unverified_sources"][0]["source"], "gcp_peerings")
 
     def test_healthy_autopilot_and_standard_gke_fixtures(self):
         for name, autopilot in (("autopilot-ok", True), ("standard-ok", False)):
@@ -182,6 +200,7 @@ class TestSovereigntyGovernor(unittest.TestCase):
         for finding in (
             {"gcp_firewall_rules": [{"name": "open-v4", "source_ranges": ["0.0.0.0/0"]}]},
             {"gcp_firewall_rules": [{"name": "open-v6", "source_ranges": ["::/0"]}]},
+            {"gcp_firewall_rules": [{"name": "halves", "source_ranges": ["0.0.0.0/1", "128.0.0.0/1"]}]},
             {"gcp_iam_policies": [{"role": "roles/editor", "members": ["serviceAccount:x"]}]},
             {"gcp_iam_policies": [{"role": "roles/storage.objectViewer", "members": ["allUsers"]}]},
             {"gcp_iam_policies": [{"role": "roles/run.invoker", "members": ["user:a", "allAuthenticatedUsers"]}]},
