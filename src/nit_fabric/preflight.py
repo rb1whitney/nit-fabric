@@ -20,14 +20,28 @@ class PreFlightChecker:
     def check_gcloud(self) -> bool:
         """Verify Google Cloud CLI authentication."""
         try:
-            res = subprocess.run(
+            result = subprocess.run(
                 ["gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
                 check=True,
                 capture_output=True,
-                text=True,
+                text=True
             )
-            return bool(res.stdout.strip())
+            return bool(isinstance(result.stdout, str) and result.stdout.strip())
         except (subprocess.CalledProcessError, FileNotFoundError):
+            return False
+
+    def check_kubectl(self) -> bool:
+        """Verify kubectl can reach the cluster."""
+        try:
+            subprocess.run(
+                ["kubectl", "cluster-info"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
             return False
 
     def run_all(self, mode: str = "cli") -> bool:
@@ -35,7 +49,14 @@ class PreFlightChecker:
         if mode == "mock":
             print("[PREFLIGHT] Mock mode enabled. Skipping auth checks.")
             return True
-            
+
+        if mode == "k3s":
+            if not self.check_kubectl():
+                print("[PREFLIGHT] ERROR: kubectl cannot reach the cluster. Check KUBECONFIG.")
+                return False
+            print("[PREFLIGHT] Kubernetes cluster access: OK")
+            return True
+
         print("[PREFLIGHT] Verifying cloud provider authentication...")
         aws_ok = self.check_aws()
         gcloud_ok = self.check_gcloud()

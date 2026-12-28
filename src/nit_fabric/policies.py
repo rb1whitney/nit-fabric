@@ -11,7 +11,10 @@ logger = logging.getLogger("nit-fabric.policies")
 
 class Policy:
     """Base class for all deterministic policies."""
-    def __init__(self, name: str, description: str, severity: str = "CRITICAL", params: dict[str, Any] | None = None):
+    def __init__(self, name: str, description: str, severity: str = "CRITICAL", params: dict[str, Any] | None = None,
+                 scope: str | None = None):
+        # None applies in every mode; "cloud" and "k3s" restrict the policy to that environment
+        self.scope = scope
         self.name = name
         self.description = description
         self.severity = severity
@@ -327,8 +330,21 @@ class ResourceAttributePolicy(Policy):
         expected_value = self.params.get("expected_value")
         
         resources = context.get(resource_type, [])
+        is_cloud_resource = bool(resource_type) and (
+            resource_type.startswith(("gcp_", "aws_")) or resource_type in ("gke_clusters", "vpcs")
+        )
         for res in resources:
-            if res.get(attribute) != expected_value:
+            uncollected = is_cloud_resource and (attribute not in res or res.get(attribute) is None)
+            if uncollected or res.get(attribute) != expected_value:
+                proposal = (
+                    f"Unverified: attribute '{attribute}' was not collected for {res.get('name')} "
+                    f"(expected {expected_value})."
+                    if uncollected
+                    else f"Set {attribute} to {expected_value} for {res.get('name')}."
+                )
+                meta = {"resource": res.get("name"), "attr": attribute, "val": expected_value}
+                if uncollected:
+                    meta["unverified"] = True
                 violations.append(BoundaryViolation(
                     rule=UnifiedSecurityRule(
                         rule_id=f"attr-mismatch-{res.get('name', 'unknown')}",
@@ -337,10 +353,10 @@ class ResourceAttributePolicy(Policy):
                         action="DENY"
                     ),
                     violation_type=self.name,
-                    remediation_proposal=f"Set {attribute} to {expected_value} for {res.get('name')}.",
+                    remediation_proposal=proposal,
                     advice=self.advice,
                     severity=self.severity,
-                    metadata={"resource": res.get("name"), "attr": attribute, "val": expected_value}
+                    metadata=meta
                 ))
         return violations
 
@@ -349,7 +365,13 @@ class ResourceExistencePolicy(Policy):
     def evaluate(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         violations = []
         resource_type = self.params.get("resource_type")
-        if not context.get(resource_type):
+        # A dotted resource_type reaches into nested context, e.g. k8s_mesh.pods
+        found = context
+        for key in resource_type.split("."):
+            found = (found or {}).get(key)
+        if not found:
+            # None means discovery never collected it, which says nothing about whether it exists
+            uncollected = found is None
             violations.append(BoundaryViolation(
                 rule=UnifiedSecurityRule(
                     rule_id=f"missing-{resource_type}",
@@ -358,9 +380,14 @@ class ResourceExistencePolicy(Policy):
                     action="DENY"
                 ),
                 violation_type=self.name,
-                remediation_proposal=f"Deploy required resource type: {resource_type}.",
+                remediation_proposal=(
+                    f"Unverified: resource type '{resource_type}' was not collected."
+                    if uncollected
+                    else f"Deploy required resource type: {resource_type}."
+                ),
                 advice=self.advice,
-                severity=self.severity
+                severity=self.severity,
+                metadata={"unverified": True} if uncollected else {}
             ))
         return violations
 
@@ -395,7 +422,8 @@ class PolicyLoader:
                     name=p_cfg["name"],
                     description=p_cfg["description"],
                     severity=p_cfg["severity"],
-                    params=p_cfg.get("params", {})
+                    params=p_cfg.get("params", {}),
+                    scope=p_cfg.get("scope")
                 ))
         return policies
 
@@ -408,6 +436,12 @@ class PolicyEngine:
 
     def run_all(self, context: dict[str, Any]) -> list[BoundaryViolation]:
         all_violations = []
+        is_k3s = context.get("mode") == "k3s"
+        excluded_scope = "cloud" if is_k3s else "k3s"
         for policy in self.policies:
+            if policy.scope == excluded_scope:
+                continue
+            if is_k3s and isinstance(policy, InspectionVPCPolicy):
+                continue
             all_violations.extend(policy.evaluate(context))
         return all_violations

@@ -41,6 +41,18 @@ Queries active cloud resource managers and serializes current topology:
 ```
 *Creates [context.json](example-out/context.json) and [network_state.md](example-out/network_state.md).*
 
+The scan reads every AWS region the account has turned on, and ends with a verdict:
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `COMPLIANT` | 0 | everything that matters was read, and nothing failed |
+| `NON_COMPLIANT` | 2 | at least one serious problem; see the tips |
+| `UNVERIFIED` | 2 | something that matters could not be read, usually a missing permission |
+
+A region blocked by an organization policy counts as unread, so the verdict is at best `UNVERIFIED`. Problems in the
+regions that could be read are still reported. `--mode k3s` reads one namespace, `cloud-boot-app` unless
+`--namespace` names another, so its verdict covers only that one.
+
 ### 2.2 Step 2: Evaluate Compliance & Policies
 Executes rule validation to display remediation advice:
 ```bash
@@ -65,9 +77,12 @@ Outputs executable command patches or Terraform updates:
 To run the tool headless in GitOps pipelines (e.g., GitHub Actions, GitLab CI):
 * **AWS Authentication**: Configure OIDC Role Assumption to exchange pipeline JWT tokens for temporary AWS IAM session tokens.
 * **GCP Authentication**: Expose the pipeline container to Workload Identity Pool bindings.
-* **Fail-on-Error Pipeline Integration**: Add the `--strict` flag to fail the pipeline build phase if any `CRITICAL` vulnerability is found:
+* **Fail-on-Error Pipeline Integration**: `scan` fails the pipeline unless the verdict is `COMPLIANT`, and `remediate --strict` fails it if any `CRITICAL` vulnerability is found. Run both, because the second one explains the failure:
 ```bash
-./bin/nit-fabric scan --mode cli && ./bin/nit-fabric remediate --strict
+status=0
+./bin/nit-fabric scan --mode cli || status=$?
+./bin/nit-fabric remediate --strict || status=$?
+exit "$status"
 ```
 
 ---

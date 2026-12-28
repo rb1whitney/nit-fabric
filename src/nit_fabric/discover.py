@@ -8,6 +8,7 @@ from typing import Any
 
 from nit_fabric.aws_discoverer import AWSDiscoverer
 from nit_fabric.gcp_discoverer import GCPDiscoverer
+from nit_fabric.k8s_discoverer import APP_NAMESPACE, K8sDiscoverer
 from nit_fabric.sovereignty_governor import SovereigntyGovernor
 
 # --- SRE Configuration: Professional Logging ---
@@ -19,8 +20,9 @@ logging.basicConfig(
 logger = logging.getLogger("nit-fabric.discovery")
 
 class CloudDiscoverer:
-    def __init__(self, mode: str = "mock"):
+    def __init__(self, mode: str = "mock", namespace: str = APP_NAMESPACE):
         self.mode = mode
+        self.namespace = namespace
         self.aws_disc = AWSDiscoverer()
         self.gcp_disc = GCPDiscoverer()
         self.governor = SovereigntyGovernor()
@@ -30,17 +32,21 @@ class CloudDiscoverer:
         if self.mode == "mock":
             logger.info("Running in MOCK mode. Returning synthetic truth-report.")
             context = self._get_mock_data()
+        elif self.mode == "k3s":
+            logger.info("Initiating K3S discovery sequence...")
+            context = {"mode": "k3s", "k8s_mesh": K8sDiscoverer(self.namespace).discover_all()}
         else:
             logger.info(f"Initiating {self.mode.upper()} discovery sequence...")
             # Run high-res AWS discoverer
             aws_data = self.aws_disc.discover_all()
             
-            # Legacy compatible keys
-            context["aws_s3_buckets"] = aws_data.get("aws_s3_buckets", [])
-            context["vpcs"] = aws_data.get("vpcs", [])
-            context["aws_cidrs"] = [vpc.get("CidrBlock") for vpc in aws_data.get("vpcs", []) if vpc.get("CidrBlock")]
+            aws_unverified = aws_data.pop("unverified_sources", [])
+            context.update(aws_data)
+            if "vpcs" in aws_data:
+                context["aws_cidrs"] = [vpc["CidrBlock"] for vpc in aws_data["vpcs"] if vpc.get("CidrBlock")]
 
             # Run high-res GCP discoverer
+            unverified_sources: list[dict[str, str]] = []
             project_id = self._run_cli(["gcloud", "config", "get-value", "project"]).strip()
             # Try to get active folder/org parent id dynamically
             parent_id = ""
@@ -53,17 +59,34 @@ class CloudDiscoverer:
                         parent_id = f"{parent.get('type')}s/{parent.get('id')}"
                 except Exception as e:
                     logger.warning(f"Could not resolve project parent hierarchy: {e}")
-            
+                    # Without the parent nobody knows whether these apply, so they must not be waved through
+                    unverified_sources += [
+                        {"source": source, "reason": f"could not resolve project parent hierarchy: {e}"}
+                        for source in ("gcp_hierarchical_firewalls", "gcp_vpc_sc")
+                    ]
+
             if project_id:
                 gcp_data = self.gcp_disc.discover_all(project_id, parent_id)
+                known = {item["source"] for item in unverified_sources}
+                gcp_data["unverified_sources"] = unverified_sources + [
+                    item for item in gcp_data.get("unverified_sources", []) if item.get("source") not in known
+                ]
+                # Both clouds report NAT gateways; unknown in both is the only way to stay unknown
+                nats = [d["nat_gateways"] for d in (aws_data, gcp_data) if d.get("nat_gateways") is not None]
                 context.update(gcp_data)
-                if "gcp_cidrs" not in context:
-                    context["gcp_cidrs"] = [
-                        s["ipCidrRange"]
-                        for s in context.get("gcp_subnets", [])
-                        if isinstance(s, dict) and s.get("ipCidrRange")
-                    ]
-        
+                context["nat_gateways"] = [nat for found in nats for nat in found] if nats else None
+                context.setdefault(
+                    "gcp_cidrs", [c for s in gcp_data.get("gcp_subnets", []) for c in s.get("cidrs", [])]
+                )
+            else:
+                logger.warning("No active gcloud project configured; skipping GCP discovery.")
+                unverified_sources.append({
+                    "source": "gcp",
+                    "reason": "no active gcloud project configured",
+                })
+                context["unverified_sources"] = unverified_sources
+            context["unverified_sources"] = aws_unverified + context["unverified_sources"]
+
         # Injects Sovereignty Audit & Score into context
         audit_results = self.governor.calculate_score(context)
         context.update(audit_results)
@@ -121,12 +144,13 @@ class CloudDiscoverer:
 
 def main():
     parser = argparse.ArgumentParser(description="nit-fabric High-Resolution Discoverer")
-    parser.add_argument("--mode", choices=["mock", "cli", "terraform"], default="mock", help="Discovery mode")
+    parser.add_argument("--mode", choices=["mock", "cli", "terraform", "k3s"], default="mock", help="Discovery mode")
     
     # Default to projects/nit-fabric/out/context.json
     default_output = Path(__file__).parent.parent.parent / "out" / "context.json"
     parser.add_argument("--output", default=str(default_output), help="Output file")
     parser.add_argument("--verbose", action="store_true", help="Show raw CLI commands being executed")
+    parser.add_argument("--namespace", default=APP_NAMESPACE, help="Namespace to scan in k3s mode")
     args = parser.parse_args()
 
     if args.verbose:
@@ -135,8 +159,23 @@ def main():
     # Ensure output directory exists
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
 
-    discoverer = CloudDiscoverer(mode=args.mode)
-    truth_report = discoverer.discover_all()
+    discoverer = CloudDiscoverer(mode=args.mode, namespace=args.namespace)
+    try:
+        truth_report = discoverer.discover_all()
+    except (RuntimeError, ValueError, KeyError) as e:
+        logger.error(f"Discovery failed: {e}")
+        # A report from an earlier run must not pass for this one
+        Path(args.output).unlink(missing_ok=True)
+        sys.exit(1)
+
+    logger.info(
+        f"Compliance: {truth_report['compliance_status']} (score {truth_report['sovereignty_score']})"
+    )
+    for tip in truth_report["remediation_tips"]:
+        logger.warning(tip)
+    for item in truth_report.get("unverified_sources", []):
+        note = "not in use" if item.get("not_applicable") else "not verified"
+        logger.warning(f"{item['source']}: {note}")
 
     with open(args.output, "w") as f:
         json.dump(truth_report, f, indent=2)
